@@ -223,7 +223,11 @@ def _1d_exact_gmm_bic_cpu(
     found = False
     for piL, mL, vL, mR, vR in cands:
         gmm_cut = _exact_gmm_bayes_cut(piL, mL, vL, mR, vR)
-        m_left = float(np.sum(weights[proj <= gmm_cut]))
+        left_mask = proj <= gmm_cut
+        n_left = int(np.sum(left_mask))
+        if n_left < 2 or (n - n_left) < 2:
+            continue
+        m_left = float(np.sum(weights[left_mask]))
         if m_left < min_child_mass or (total_w - m_left) < min_child_mass:
             continue
         lpL = math.log(piL) - 0.5 * (math.log(2.0 * math.pi * vL) + ((proj - mL) ** 2) / vL)
@@ -301,7 +305,11 @@ def _1d_exact_gmm_bic_cuda(
             cands = _hist_em_3start(centers[nz], hist[nz] / float(np.sum(hist[nz])), v1, dx)
             for piL, mL, vL, mR, vR in cands:
                 gmm_cut = _exact_gmm_bayes_cut(piL, mL, vL, mR, vR)
-                m_left = float(torch.sum(w_sub[pj64 <= gmm_cut]).item())
+                left_mask = pj64 <= gmm_cut
+                n_left = int(torch.sum(left_mask).item())
+                if n_left < 2 or (n - n_left) < 2:
+                    continue
+                m_left = float(torch.sum(w_sub[left_mask]).item())
                 if m_left < min_child_mass or (mass - m_left) < min_child_mass:
                     continue
                 cL = math.log(piL) - 0.5 * math.log(2.0 * math.pi * vL)
@@ -691,6 +699,39 @@ def _effective_rank(cov: np.ndarray, K: int) -> float:
     return float(np.clip((tr1 * tr1) / tr2, 1.0, float(K)))
 
 
+def _donor_weights_and_neff(donor_counts: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return per-donor cell weights and effective cells per donor with zero-constant leave-one-out leverage capping.
+
+    For D >= 2, caps each donor via m_d = min(1, n_d * D * mean_{e != d}(1 / n_e)) using cancellation-free
+    prefix/suffix sums. Clipping (m_d < 1) occurs iff donor d accounts for more than D / (2 * D - 1) (> 50%)
+    of sum(1 / n_e), giving scale-invariant per-cell weights w_d = m_d / (n_d * sum(m)) and Kish effective
+    cells per donor n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d). Balanced cohorts, any cohort where at least
+    two donors tie at the minimum count (at any depth ratio), and unequal designs below the leverage bound
+    stay bit-identical to 1 / (D * n_d) and harmonic n_eff_donor. With D - 1 equal healthy donors, clipping
+    starts when n_max > D * n_min. Trade-off: two simultaneous extreme low-count outliers mask each other in
+    the leave-one-out mean and stay unclipped, and a single shallow donor in a heterogeneous minority arm
+    can still be damped if its count falls below 1 / (D * mean_{e != d}(1 / n_e)).
+    """
+    dc = np.maximum(np.asarray(donor_counts, dtype=np.float64), 1.0)
+    D = len(dc)
+    if D == 0:
+        return np.zeros(0, dtype=np.float64), 0.0
+    if D == 1:
+        m = np.ones(1, dtype=np.float64)
+    else:
+        inv_dc = 1.0 / dc
+        pref = np.concatenate(([0.0], np.cumsum(inv_dc[:-1])))
+        suff = np.concatenate((np.cumsum(inv_dc[:0:-1])[::-1], [0.0]))
+        mean_other_inv = (pref + suff) / float(D - 1)
+        m = np.minimum(1.0, dc * float(D) * mean_other_inv)
+    m_sum = float(np.sum(m))
+    w_per_donor = m / (m_sum * dc)
+    m2 = m * m
+    # Effective cells per donor: Kish cell ESS divided by Kish donor ESS.
+    n_eff_donor = float(np.sum(m2) / np.sum(m2 / dc))
+    return w_per_donor, n_eff_donor
+
+
 def build_quantized_manifold(
     Z: np.ndarray,
     donor_labels: np.ndarray,
@@ -700,6 +741,12 @@ def build_quantized_manifold(
     Deterministic O(N K log M) donor-balanced Schwarz-BIC Ward-PCA quantization + streaming soft accumulation.
     Uses ONE unified split criterion (exact 1D Schwarz BIC > 0) with Smyth-EB-moderated leaf variances,
     scale-invariant effective-rank log-determinants, and exact log-posterior top-q candidate selection.
+
+    Donor weights apply the zero-constant leave-one-out leverage bound
+    m_d = min(1, n_d * D * mean_{e != d}(1 / n_e)) (for D >= 2) with per-cell weights
+    w_d = m_d / (n_d * sum(m)) and effective cells per donor n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d)
+    across tree partitioning, leaf moments, leaf_masses, mass_cut, soft assignment, and the Gram matrix.
+    Whenever all m_d == 1, results are bit-identical to 1 / (D * n_d) and harmonic n_eff_donor.
     """
     from .glmm import smyth_eb_shrink
 
@@ -710,9 +757,9 @@ def build_quantized_manifold(
     donor_codes = donor_codes.astype(np.int32)
     D = len(donor_names)
 
-    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0)))
-    w = 1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))
-    min_child_mass = 1.0 / max(n_eff_donor, 2.0)
+    w_per_donor, n_eff_donor = _donor_weights_and_neff(donor_counts)
+    w = w_per_donor[donor_codes]
+    min_child_mass = max(1.0 / max(n_eff_donor, 2.0), float(np.max(w_per_donor)))
 
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
     Z_gpu = None

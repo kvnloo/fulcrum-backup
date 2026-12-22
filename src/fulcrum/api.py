@@ -7,7 +7,13 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import TreeNode, QuantizedManifold, build_quantized_manifold, project_leaf_values_streaming
+from .quantize import (
+    TreeNode,
+    QuantizedManifold,
+    _donor_weights_and_neff,
+    build_quantized_manifold,
+    project_leaf_values_streaming,
+)
 from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
 from .glmm import build_design_matrix, fit_null_only_batch
 from .wfr import normal_bundle_macro_wfr_pullback
@@ -99,8 +105,8 @@ def _build_empty_latent_result(
     donor_names, donor_codes, donor_counts = np.unique(donor_labels, return_inverse=True, return_counts=True)
     donor_codes = donor_codes.astype(np.int32)
     D = len(donor_names)
-    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0))) if D > 0 else 0.0
-    w = (1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))) if N > 0 and D > 0 else np.zeros(N, dtype=np.float64)
+    w_per_donor, n_eff_donor = _donor_weights_and_neff(donor_counts)
+    w = w_per_donor[donor_codes]
     mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
     node0 = TreeNode(
         node_id=0,
