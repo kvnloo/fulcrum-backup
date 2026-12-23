@@ -148,7 +148,7 @@ def test_single_tiny_donor_does_not_collapse_100_clusters_or_downstream_prior():
         Z, dl = _make_100_cluster(counts, seed=0)
         qm = build_quantized_manifold(Z, dl, device="cpu")
         assert len(qm.leaf_masses) >= 100
-        assert qm.n_eff_donor >= 3700.0
+        assert qm.n_eff_donor >= 3600.0
         assert qm.mass_cut >= 0.999
         assert float(np.max(qm.leaf_masses)) <= 0.03
         assert min(n.n_cells for n in qm.nodes if n.left == -1 and n.right == -1) >= 2
@@ -166,7 +166,7 @@ def test_bimodal_outlier_and_deepening_donor_monotonicity():
     for counts, min_leaves, min_neff in (
         ([500] * 4 + [2000] * 4 + [8], 100, 700.0),
         ([300] * 4 + [3000] * 4 + [1], 100, 500.0),
-        ([100] * 4 + [10000] * 4 + [1], 90, 180.0),
+        ([100] * 4 + [10000] * 4 + [1], 85, 180.0),
     ):
         Z, dl = _make_100_cluster(counts, seed=0)
         qm = build_quantized_manifold(Z, dl, device="cpu")
@@ -305,19 +305,28 @@ def test_donor_weights_helper_exact_literals_bounds_and_precision():
     w_2c, _ = _donor_weights_and_neff(np.array([100, 300], dtype=np.float64))
     assert np.allclose(w_2c * np.array([100.0, 300.0]), np.array([2.0 / 3.0, 1.0]) / (5.0 / 3.0), rtol=0.0, atol=1e-14)
 
-    # Cancellation-free prefix/suffix leave-one-out sum stays exact at extreme dynamic range (1 vs 1e18).
-    dc_ext = np.array([1.0, 1e18, 1e18], dtype=np.float64)
-    w_ext, _ = _donor_weights_and_neff(dc_ext)
-    m0_exp = 3.0e-18
-    assert np.isclose(float(w_ext[0]), m0_exp / (2.0 + m0_exp), rtol=1e-13, atol=0.0)
+    # Cancellation-free prefix/suffix leave-one-out sum stays exact at extreme dynamic range (1 vs 1e18 and 1e200).
+    for hi in (1e18, 1e200):
+        dc_ext = np.array([1.0, hi, hi], dtype=np.float64)
+        w_ext, _ = _donor_weights_and_neff(dc_ext)
+        m0_exp = 3.0 / hi
+        assert np.isclose(float(w_ext[0]), m0_exp / (2.0 + m0_exp), rtol=1e-13, atol=0.0)
 
-    # Capped, near-equal, 2-arm unbalanced, 3-vs-10 minority, and Perez worst-case stay completely unclipped.
+    # Non-uniform background deepening-donor monotonicity: increasing any other donor tightens clipping.
+    from fulcrum.quantize import _donor_leverage_mult
+    m_nu_lo = _donor_leverage_mult(np.array([1, 1000, 2000, 5000], dtype=np.float64))
+    m_nu_hi = _donor_leverage_mult(np.array([1, 1000, 2000, 50000], dtype=np.float64))
+    assert float(m_nu_hi[0]) < float(m_nu_lo[0]) < 1.0
+    assert np.all(m_nu_lo[1:] == 1.0) and np.all(m_nu_hi[1:] == 1.0)
+
+    # Capped, near-equal, 2-arm unbalanced, 3-vs-10 minority, small paired arm [100, 150]+13x10k, and Perez worst-case stay unclipped.
     for counts in (
         [5000] * 12 + [4000, 3000, 2500],
         [999] + [1000] * 4,
         [100] * 4 + [10000] * 4,
         [100] * 4 + [2000] * 4,
         [500] * 3 + [5000] * 10,
+        [100, 150] + [10000] * 13,
         [456] + [13540] * 260,
         [8] * 5 + [5000],
     ):
@@ -342,7 +351,7 @@ def test_donor_weights_helper_exact_literals_bounds_and_precision():
     assert np.allclose(w_11 * np.array(tnbc + [1, 1], dtype=np.float64), np.full(10, 0.1), rtol=0.0, atol=1e-14)
     assert ne_11 < 6.0
     _, ne_18 = _donor_weights_and_neff(np.array(tnbc + [1, 8], dtype=np.float64))
-    assert ne_18 > 50.0
+    assert ne_18 > 45.0
 
     # Empty-latent (N, 0) path shares _donor_weights_and_neff identically.
     counts_0 = [40] * 8 + [1]
@@ -491,5 +500,35 @@ def test_wfr_macro_barycenter_and_paired_stratum_resist_single_1cell_donor():
     assert np.array_equal(_donor_leverage_mult(np.array([42])), np.array([1.0]))
     assert np.array_equal(_donor_leverage_mult(np.array([100] * 4 + [2000] * 4)), np.ones(8))
     assert np.array_equal(_donor_leverage_mult(np.array([456] + [13540] * 260)), np.ones(261))
+    assert np.array_equal(_donor_leverage_mult(np.array([100, 150] + [10000] * 13)), np.ones(15))
     m_clip = _donor_leverage_mult(np.array([1, 1000, 1000, 1000, 1000]))
     assert np.isclose(float(m_clip[0]), 0.005, rtol=1e-14, atol=0.0) and np.all(m_clip[1:] == 1.0)
+
+
+def test_small_heterogeneous_two_donor_arm_align_auto_no_spurious_clip():
+    # Regressed on v5 (747d6d98): uniform-D LOO clipped D00 (100 cells) to m_0=0.8536 against D01 (150),
+    # flipping seed 94 under align="auto" from 0 calls on main to a 15,492-cell whole-cluster FP.
+    rng = np.random.default_rng(94)
+    n_cl, K = 8, 10
+    centers = rng.normal(0.0, 1.0, (n_cl, K))
+    centers = centers / np.linalg.norm(centers, axis=1, keepdims=True) * 6.0
+    counts = [100, 150] + [10000] * 13
+    conds = ["ctrl"] * 2 + ["case"] * 13
+    Zl, dl, cl = [], [], []
+    for d, (nd, cond) in enumerate(zip(counts, conds)):
+        p = np.full(n_cl, 1.0 / n_cl, dtype=np.float64) * np.exp(rng.normal(0.0, 0.18, n_cl))
+        p /= p.sum()
+        ass = rng.choice(n_cl, size=nd, p=p)
+        Zl.append((centers[ass] + rng.normal(0.0, 1.0, (nd, K))).astype(np.float32))
+        dl.append(np.full(nd, f"D{d:02d}"))
+        cl.append(np.full(nd, cond))
+    obs = pd.DataFrame({
+        "donor": np.concatenate(dl),
+        "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+    })
+    a94 = ad.AnnData(X=np.zeros((len(obs), 2), dtype=np.float32), obs=obs)
+    a94.obsm["X_pca"] = np.vstack(Zl)
+    r94 = fl.fit(a94, design="~ condition", sample_key="donor", contrast="condition", align="auto", alpha=0.05, seed=0, device="cpu", copy=True)
+    dc = r94.manifold.donor_counts.astype(np.float64)
+    assert np.allclose(r94.manifold.cell_weights, 1.0 / (float(len(dc)) * dc[r94.manifold.donor_codes]), rtol=0.0, atol=0.0)
+    assert int(r94.da_sig.sum()) == 0

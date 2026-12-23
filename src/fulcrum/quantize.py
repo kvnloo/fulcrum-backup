@@ -700,37 +700,52 @@ def _effective_rank(cov: np.ndarray, K: int) -> float:
 
 
 def _donor_leverage_mult(donor_counts: np.ndarray) -> np.ndarray:
-    """Return zero-constant leave-one-out leverage multipliers m_d in (0, 1] for donor_counts.
+    """Return zero-constant Kish-effective-D leave-one-out leverage multipliers m_d in (0, 1].
 
-    For D >= 2, m_d = min(1, n_d * D * mean_{e != d}(1 / n_e)) via cancellation-free prefix/suffix
-    sums. Clipping (m_d < 1) occurs iff donor d accounts for more than D / (2 * D - 1) (> 50%) of
-    sum(1 / n_e), so at most one donor is ever clipped. Balanced cohorts, cohorts where at least
-    two donors tie at the minimum count, and unequal designs below the leverage bound return exact 1s.
+    For D >= 2, let v_e = 1 / n_e (rescaled by min(n_e) so v_e in (0, 1]), s_{1,-d} = sum_{e != d} v_e,
+    and s_{2,-d} = sum_{e != d} v_e^2, with background Kish effective count
+    D_{eff,-d} = s_{1,-d}^2 / s_{2,-d}. Then
+      m_d = min(1, n_d * (s_{1,-d} + s_{2,-d} / s_{1,-d}))
+          = min(1, n_d * (D_{eff,-d} + 1) * s_{1,-d} / D_{eff,-d})
+    via cancellation-free prefix/suffix sums (with the exact Cauchy-Schwarz floor s_{1,-d} / (D - 1) on
+    the second term to avoid float64 underflow at extreme dynamic ranges). Clipping (m_d < 1) requires
+    v_d > s_{1,-d} + s_{2,-d} / s_{1,-d} > s_{1,-d} (strictly > 50% of sum(v_e)), so at most one donor
+    is ever clipped. It is scale-invariant, strictly monotone increasing in n_d and non-increasing in
+    every other n_e, reduces identically to min(1, n_d * D * mean_{e != d}(1 / n_e)) when all other
+    donors are equal (and for all D = 2 cohorts), and never clips a shallow donor matched by a close
+    partner (e.g. [100, 150] vs 13 x 10,000 returns exact 1s).
     """
     dc = np.maximum(np.asarray(donor_counts, dtype=np.float64), 1.0)
     D = len(dc)
     if D <= 1:
         return np.ones(D, dtype=np.float64)
-    inv_dc = 1.0 / dc
-    pref = np.concatenate(([0.0], np.cumsum(inv_dc[:-1])))
-    suff = np.concatenate((np.cumsum(inv_dc[:0:-1])[::-1], [0.0]))
-    mean_other_inv = (pref + suff) / float(D - 1)
-    return np.minimum(1.0, dc * float(D) * mean_other_inv)
+    # Rescale by min(dc) so v in (0, 1] and v^2 stay finite across realistic and extreme ratios.
+    dc_s = dc / float(np.min(dc))
+    v = 1.0 / dc_s
+    v2 = v * v
+    pref1 = np.concatenate(([0.0], np.cumsum(v[:-1])))
+    suff1 = np.concatenate((np.cumsum(v[:0:-1])[::-1], [0.0]))
+    s1 = pref1 + suff1
+    pref2 = np.concatenate(([0.0], np.cumsum(v2[:-1])))
+    suff2 = np.concatenate((np.cumsum(v2[:0:-1])[::-1], [0.0]))
+    s2 = pref2 + suff2
+    s2_over_s1 = np.maximum(s2 / np.maximum(s1, 1e-300), s1 / float(D - 1))
+    return np.minimum(1.0, dc_s * (s1 + s2_over_s1))
 
 
 def _donor_weights_and_neff(donor_counts: np.ndarray) -> tuple[np.ndarray, float]:
-    """Return per-donor cell weights and effective cells per donor with zero-constant leave-one-out leverage capping.
+    """Return per-donor cell weights and effective cells per donor with Kish-effective-D LOO capping.
 
-    Reuses _donor_leverage_mult (m_d = min(1, n_d * D * mean_{e != d}(1 / n_e)) for D >= 2), giving
-    scale-invariant per-cell weights w_d = m_d / (n_d * sum(m)) and Kish effective cells per donor
-    n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d). Balanced cohorts, any cohort where at least two donors
-    tie at the minimum count (at any depth ratio), and unequal designs below the leverage bound return
-    exact 1s and stay bit-identical to 1 / (D * n_d) and harmonic n_eff_donor (end-to-end tree parity
-    holds for D >= 2 whenever min_child_mass > max(w_d); degenerate D = 1, [1, 1], and [1, 2] are
-    rejected from singleton splits by the two-cell child guard). With D - 1 equal healthy donors, clipping
-    starts when n_max > D * n_min. Trade-off: two simultaneous extreme low-count outliers mask each
-    other in the leave-one-out mean and stay unclipped, and a single shallow donor in a heterogeneous
-    minority arm can still be damped if its count falls below 1 / (D * mean_{e != d}(1 / n_e)).
+    Reuses _donor_leverage_mult (m_d = min(1, n_d * (s_{1,-d} + s_{2,-d} / s_{1,-d})) for D >= 2),
+    giving scale-invariant per-cell weights w_d = m_d / (n_d * sum(m)) and Kish effective cells per
+    donor n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d). Balanced cohorts, any cohort where at least
+    two donors tie at the minimum count (at any depth ratio), and unequal designs below the leverage
+    bound return exact 1s and stay identical to 1 / (D * n_d) and harmonic n_eff_donor (end-to-end
+    tree parity holds for D >= 2 whenever min_child_mass > max(w_d); degenerate D = 1, [1, 1], and
+    [1, 2] are rejected from singleton splits by the two-cell child guard). With D - 1 equal healthy
+    donors, clipping starts when n_max > D * n_min. Trade-off: two simultaneous extreme low-count
+    outliers mask each other in the leave-one-out background and stay unclipped, and a lone shallow
+    donor separated from its nearest arm-mate can still be damped when v_d > s_{1,-d} + s_{2,-d}/s_{1,-d}.
     """
     dc = np.maximum(np.asarray(donor_counts, dtype=np.float64), 1.0)
     if len(dc) == 0:
@@ -754,12 +769,12 @@ def build_quantized_manifold(
     Uses ONE unified split criterion (exact 1D Schwarz BIC > 0) with Smyth-EB-moderated leaf variances,
     scale-invariant effective-rank log-determinants, and exact log-posterior top-q candidate selection.
 
-    Donor weights apply the zero-constant leave-one-out leverage bound
-    m_d = min(1, n_d * D * mean_{e != d}(1 / n_e)) (for D >= 2) with per-cell weights
-    w_d = m_d / (n_d * sum(m)) and effective cells per donor n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d)
-    across tree partitioning, leaf moments, leaf_masses, mass_cut, soft assignment, and the Gram matrix.
-    Whenever all m_d == 1 (for D >= 2 with min_child_mass > max(w_d)), results are bit-identical to
-    1 / (D * n_d) and harmonic n_eff_donor.
+    Donor weights apply the zero-constant Kish-effective-D leave-one-out leverage bound
+    m_d = min(1, n_d * (s_{1,-d} + s_{2,-d} / s_{1,-d})) with v_e = 1 / n_e (for D >= 2), giving
+    per-cell weights w_d = m_d / (n_d * sum(m)) and effective cells per donor
+    n_eff_donor = sum(m_d^2) / sum(m_d^2 / n_d) across tree partitioning, leaf moments, leaf_masses,
+    mass_cut, soft assignment, and the Gram matrix. Whenever all m_d == 1 (for D >= 2 with
+    min_child_mass > max(w_d)), results match 1 / (D * n_d) and harmonic n_eff_donor exactly.
     """
     from .glmm import smyth_eb_shrink
 
