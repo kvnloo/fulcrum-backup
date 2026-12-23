@@ -4,10 +4,19 @@ import math
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
-from .quantize import QuantizedManifold, _resolve_torch_device
+from .quantize import QuantizedManifold, _donor_leverage_mult, _resolve_torch_device
+from .gauge import _weighted_median_interp
 
 
-def _collect_stats_cuda(Z32: np.ndarray, donor_codes: np.ndarray, cell_macro: np.ndarray, D: int, M_macro: int, torch_dev):
+def _collect_stats_cuda(
+    Z32: np.ndarray,
+    donor_codes: np.ndarray,
+    cell_macro: np.ndarray,
+    D: int,
+    M_macro: int,
+    torch_dev,
+    donor_mult: np.ndarray | None = None,
+):
     """Exact GPU scatter_add for (D, M_macro) counts, sums, and within-donor macro trace variances."""
     import torch
     N, K = Z32.shape
@@ -28,6 +37,9 @@ def _collect_stats_cuda(Z32: np.ndarray, donor_codes: np.ndarray, cell_macro: np
         means = sums / torch.clamp(counts.unsqueeze(1).to(torch.float64), min=1.0)
         donor_tot = counts.view(D, M_macro).sum(dim=1, keepdim=True).clamp(min=1).to(torch.float64)
         w_dm = (counts.view(D, M_macro).to(torch.float64) / donor_tot) / torch.clamp(counts.view(D, M_macro).to(torch.float64) - 1.0, min=1.0)
+        if donor_mult is not None:
+            m_t = torch.as_tensor(donor_mult, dtype=torch.float64, device=torch_dev).unsqueeze(1)
+            w_dm = w_dm * m_t
         w_dm = torch.where(counts.view(D, M_macro) >= 2, w_dm, torch.zeros_like(w_dm)).view(DM)
 
         # We only need tr(Sigma_c) = sum_i w_i ||z_i - mu||^2 (O(N K), ZERO K x K matrix!)
@@ -70,6 +82,9 @@ def normal_bundle_macro_wfr_pullback(
     if M < 2 or D < 2:
         return Z, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
 
+    m_d = _donor_leverage_mult(qm.donor_counts)
+    all_unif = bool(np.all(m_d == 1.0))
+
     R_comp = float(np.sum(np.exp(-tau_comp * eigvals_L)))
     M_macro = int(np.clip(round(R_comp), 2, M))
 
@@ -87,7 +102,9 @@ def normal_bundle_macro_wfr_pullback(
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
 
     if torch_dev is not None:
-        dm_counts, dm_sums, tr_sums = _collect_stats_cuda(Z32, qm.donor_codes, cell_macro, D, M_macro, torch_dev)
+        dm_counts, dm_sums, tr_sums = _collect_stats_cuda(
+            Z32, qm.donor_codes, cell_macro, D, M_macro, torch_dev, donor_mult=None if all_unif else m_d
+        )
     else:
         dm_counts = np.zeros((D, M_macro), dtype=np.int64)
         dm_sums = np.zeros((D, M_macro, K), dtype=np.float64)
@@ -121,10 +138,14 @@ def normal_bundle_macro_wfr_pullback(
                 if nc >= 2:
                     mu_c = s_z / float(nc)
                     Xc = Zc - mu_c
-                    tr_sums[ci] += (float(nc) / float(nd)) * (float(np.sum(Xc * Xc)) / float(nc - 1))
+                    w_tr = (float(nc) / float(nd)) * (float(np.sum(Xc * Xc)) / float(nc - 1))
+                    tr_sums[ci] += w_tr if all_unif else (m_d[d] * w_tr)
 
     donor_totals = np.maximum(np.sum(dm_counts, axis=1), 1).astype(np.float64)
-    w_sums = np.sum(np.where(dm_counts >= 2, dm_counts / donor_totals[:, None], 0.0), axis=0)
+    if all_unif:
+        w_sums = np.sum(np.where(dm_counts >= 2, dm_counts / donor_totals[:, None], 0.0), axis=0)
+    else:
+        w_sums = np.sum(np.where(dm_counts >= 2, m_d[:, None] * (dm_counts / donor_totals[:, None]), 0.0), axis=0)
 
     # O(D * M_macro) per-macro-cluster local nearest-neighbor Voronoi radii (replaces O(D * M_macro^2) global list!)
     donor_ids: dict[int, np.ndarray] = {}
@@ -134,7 +155,7 @@ def normal_bundle_macro_wfr_pullback(
 
     # Label-blind donor-profile cosine co-occurrence S_co (M_macro, M_macro) in [0, 1]:
     # ~1 for coexisting sister cell types, ~0 for condition-exclusive split states sharing only tail cells.
-    w_d_norm_co = 1.0 / donor_totals
+    w_d_norm_co = (1.0 / donor_totals) if all_unif else (m_d / donor_totals)
     P_mc = dm_counts * w_d_norm_co[:, None]
     p_norms = np.maximum(np.linalg.norm(P_mc, axis=0, keepdims=True), 1e-12)
     P_mc_u = P_mc / p_norms
@@ -168,12 +189,24 @@ def normal_bundle_macro_wfr_pullback(
     global_iso = max(float(np.median(qm.leaf_iso_vars)), 1e-12)
     pooled_tr = np.where(w_sums > 1e-12, tr_sums / np.maximum(w_sums, 1e-12), K * global_iso)
 
-    d_nn_global = float(np.median(finite_nn))
+    fin_mask = np.isfinite(nn_mat)
+    d_nn_global = float(np.median(finite_nn)) if all_unif else _weighted_median_interp(
+        nn_mat[fin_mask].astype(np.float64), np.broadcast_to(m_d[:, None], nn_mat.shape)[fin_mask]
+    )
     r_cut_vec = np.empty(M_macro, dtype=np.float64)
     for c in range(M_macro):
         col = nn_mat[:, c]
-        fin = col[np.isfinite(col)]
-        r_cut_vec[c] = 0.5 * (float(np.median(fin)) if len(fin) > 0 else d_nn_global)
+        fin = np.isfinite(col)
+        if np.any(fin):
+            if all_unif:
+                r_cut_vec[c] = 0.5 * float(np.median(col[fin]))
+            else:
+                ms_c = m_d[fin]
+                r_cut_vec[c] = 0.5 * (
+                    float(np.median(col[fin])) if np.all(ms_c == ms_c[0]) else _weighted_median_interp(col[fin].astype(np.float64), ms_c)
+                )
+        else:
+            r_cut_vec[c] = 0.5 * d_nn_global
     tau_vec = np.maximum(r_cut_vec * r_cut_vec, 1e-12)
     eps_vec = np.maximum(global_iso, 0.05 * tau_vec)
     rho_vec = tau_vec / (tau_vec + eps_vec)
@@ -181,16 +214,20 @@ def normal_bundle_macro_wfr_pullback(
     # Precompute block and stratum index structures for O(D) LOO barycenter updates
     dm_cnts_w = P_mc
     tot_m_sum = np.sum(dm_cnts_w, axis=0)
+    tot_md = float(np.sum(m_d))
 
     blk_ids = np.arange(D, dtype=np.int64) if sample_blocks is None else np.asarray(sample_blocks)
     uniq_blks, blk_inv = np.unique(blk_ids, return_inverse=True)
     n_blks = len(uniq_blks)
     blk_m_sum = np.zeros((n_blks, M_macro), dtype=np.float64)
     blk_size = np.bincount(blk_inv, minlength=n_blks)
+    blk_md = np.bincount(blk_inv, weights=m_d, minlength=n_blks)
     np.add.at(blk_m_sum, blk_inv, dm_cnts_w)
 
     stratum_donors: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     stratum_blk_donors: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+    stratum_md: dict[int, float] = {}
+    stratum_blk_md: dict[tuple[int, int], float] = {}
     if batch_strata is not None:
         for s_val in np.unique(batch_strata):
             si = int(s_val)
@@ -198,10 +235,12 @@ def normal_bundle_macro_wfr_pullback(
             s_blks = np.unique(blk_inv[d_in_s])
             if len(s_blks) >= 2:
                 stratum_donors[si] = (d_in_s, np.sum(dm_cnts_w[d_in_s], axis=0))
+                stratum_md[si] = float(np.sum(m_d[d_in_s]))
                 if sample_blocks is not None:
                     for bi in s_blks:
                         d_sb = d_in_s[blk_inv[d_in_s] == bi]
                         stratum_blk_donors[(si, int(bi))] = (d_sb, np.sum(dm_cnts_w[d_sb], axis=0))
+                        stratum_blk_md[(si, int(bi))] = float(np.sum(m_d[d_sb]))
 
     # Single exact LOO barycenter WFR pullback with true compositional marginals (a_w, ref_w)
     # and local Voronoi-scale entropic kernel (O(D * M_macro) memory).
@@ -231,24 +270,37 @@ def normal_bundle_macro_wfr_pullback(
             d_in_s, sm_tot = stratum_donors[si]
             sc_tot = stratum_c_sum[si]
             n_s = len(d_in_s)
+            sm_d = stratum_md[si]
             if sample_blocks is not None:
                 d_sb, sb_m = stratum_blk_donors[(si, bi)]
                 oc_sum = sc_tot - stratum_blk_c_sum[(si, bi)]
                 om_sum = np.maximum(sm_tot - sb_m, 0.0)
-                loo_scale = float(max(n_s - len(d_sb), 1)) / float(n_s)
+                if all_unif:
+                    loo_scale = float(max(n_s - len(d_sb), 1)) / float(n_s)
+                else:
+                    loo_scale = max(sm_d - stratum_blk_md[(si, bi)], 0.0) / max(sm_d, 1e-12)
             else:
                 oc_sum = sc_tot - cur_sums_w[d]
                 om_sum = np.maximum(sm_tot - dm_cnts_w[d], 0.0)
-                loo_scale = float(n_s - 1) / float(n_s)
+                if all_unif:
+                    loo_scale = float(n_s - 1) / float(n_s)
+                else:
+                    loo_scale = max(sm_d - float(m_d[d]), 0.0) / max(sm_d, 1e-12)
         else:
             if sample_blocks is not None and n_blks >= 2:
                 oc_sum = tot_c_sum - blk_c_sum[bi]
                 om_sum = np.maximum(tot_m_sum - blk_m_sum[bi], 0.0)
-                loo_scale = float(max(D - int(blk_size[bi]), 1)) / float(D)
+                if all_unif:
+                    loo_scale = float(max(D - int(blk_size[bi]), 1)) / float(D)
+                else:
+                    loo_scale = max(tot_md - float(blk_md[bi]), 0.0) / max(tot_md, 1e-12)
             else:
                 oc_sum = tot_c_sum - cur_sums_w[d]
                 om_sum = np.maximum(tot_m_sum - dm_cnts_w[d], 0.0)
-                loo_scale = float(D - 1) / float(D)
+                if all_unif:
+                    loo_scale = float(D - 1) / float(D)
+                else:
+                    loo_scale = max(tot_md - float(m_d[d]), 0.0) / max(tot_md, 1e-12)
         o_act = om_sum > 1e-12
         if not np.any(o_act):
             continue

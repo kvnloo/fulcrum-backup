@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import numpy as np
 from scipy.special import gammaln
+from .quantize import _donor_leverage_mult
 
 
 def compute_heat_trace_weights(
@@ -16,10 +17,9 @@ def compute_heat_trace_weights(
     Dimension-free, repartition-invariant, strictly label-blind Spectral Heat-Trace weights:
       v_tilde_m(tau_comp) propto (1 - exp(-N_eff * w_m)) * (D_eff(m) / D) * (exp(-tau_comp * L))_{mm},
     where tau_comp = (tr(L) / tr(L^2)) * log(M) is the closed-form spectral relaxation time
-    of the symmetric bipartite leaf Laplacian L = I - S, and D_eff(m) / D = (sum_d p_dm)^2 / (D sum_d p_dm^2)
-    is the strictly label-blind Kish effective fraction of supporting donors (downweighting
-    donor-specific or condition-exclusive islands in the compositional gauge while preserving exact
-    finite-sample exchangeability under H0).
+    of the symmetric bipartite leaf Laplacian L = I - S, and D_eff(m) / D is generalized via
+    _donor_leverage_mult(donor_counts) to min(1, (sum_d m_d p_dm)^2 / (D_m sum_d (m_d p_dm)^2))
+    with D_m = (sum_d m_d)^2 / sum_d m_d^2 (strictly label-blind and bit-identical when all m_d == 1).
     """
     M = len(leaf_masses)
     if M <= 1:
@@ -41,14 +41,27 @@ def compute_heat_trace_weights(
     # Smooth continuous Poisson support weight (1 - exp(-N_eff * w_m)): smoothly vanishes for dust leaves
     pois_w = 1.0 - np.exp(-np.maximum(n_eff_donor * leaf_masses, 0.0))
 
-    # Strictly label-blind Kish donor-replication fraction D_eff(m) / D in [1/D, 1]
+    # Strictly label-blind Kish donor-replication fraction weighted by _donor_leverage_mult(donor_counts):
+    # uses x_dm = m_d * P_dm normalized by D_m = (sum m_d)^2 / sum(m_d^2) so a clipped single-cell
+    # donor with P_dm = 1 cannot crush healthy multi-donor leaves; bit-identical when all m_d == 1.
     if C_leaf is not None and donor_counts is not None and C_leaf.shape[0] >= 2:
-        D = float(C_leaf.shape[0])
+        m_d = _donor_leverage_mult(donor_counts)
         P_dm = np.maximum(C_leaf, 0.0) / np.maximum(donor_counts.astype(np.float64)[:, None], 1.0)
-        s1 = np.sum(P_dm, axis=0)
-        s2 = np.sum(P_dm * P_dm, axis=0)
-        donor_rep_w = np.zeros(M, dtype=np.float64)
-        np.divide(s1 * s1, D * s2, out=donor_rep_w, where=(s2 > 1e-30))
+        if np.all(m_d == 1.0):
+            D = float(C_leaf.shape[0])
+            s1 = np.sum(P_dm, axis=0)
+            s2 = np.sum(P_dm * P_dm, axis=0)
+            donor_rep_w = np.zeros(M, dtype=np.float64)
+            np.divide(s1 * s1, D * s2, out=donor_rep_w, where=(s2 > 1e-30))
+        else:
+            x_dm = m_d[:, None] * P_dm
+            s1 = np.sum(x_dm, axis=0)
+            s2 = np.sum(x_dm * x_dm, axis=0)
+            m_sum = float(np.sum(m_d))
+            d_m = (m_sum * m_sum) / max(float(np.sum(m_d * m_d)), 1e-30)
+            donor_rep_w = np.zeros(M, dtype=np.float64)
+            np.divide(s1 * s1, d_m * s2, out=donor_rep_w, where=(s2 > 1e-30))
+            np.minimum(donor_rep_w, 1.0, out=donor_rep_w)
     else:
         donor_rep_w = np.ones(M, dtype=np.float64)
 
@@ -68,6 +81,32 @@ def _weighted_median(vals: np.ndarray, weights: np.ndarray) -> float:
     cw = np.cumsum(w_s)
     idx = int(np.searchsorted(cw, 0.5 * cw[-1]))
     return float(v_s[min(idx, len(v_s) - 1)])
+
+
+def _weighted_median_interp(vals: np.ndarray, weights: np.ndarray) -> float:
+    """Continuous, tie-order-invariant weighted quantile average over [0.5 - 1/(2*n_eff), 0.5 + 1/(2*n_eff)].
+
+    Reduces to np.median for equal weights (odd and even n), tapers outlier weight smoothly as w -> 0,
+    and avoids central-gap discontinuities when a tiny-weight donor sits between healthy values.
+    """
+    v = np.asarray(vals, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    if v.size == 0 or np.any(np.isnan(v)) or np.any(np.isnan(w)):
+        return float("nan")
+    pos = w > 0.0
+    if not np.any(pos):
+        return float(np.median(v))
+    v = v[pos]
+    w = w[pos]
+    order = np.argsort(v)
+    v_s = v[order]
+    w_s = w[order]
+    cw = np.concatenate(([0.0], np.cumsum(w_s)))
+    w_sum = float(cw[-1])
+    cw /= w_sum
+    h = 0.5 * float(np.sum(w_s * w_s)) / (w_sum * w_sum)
+    ov = np.maximum(np.minimum(cw[1:], 0.5 + h) - np.maximum(cw[:-1], 0.5 - h), 0.0)
+    return float((ov @ v_s) / float(np.sum(ov)))
 
 
 def _nb2_deviance(c: np.ndarray, mu: np.ndarray, bio_cv2: float, phi_d: float) -> np.ndarray:
@@ -100,6 +139,8 @@ def stage1_cauchy_donor_offsets(
     if M <= 1:
         return np.log(np.maximum(N_d, 1.0))
 
+    m_d = _donor_leverage_mult(donor_counts)
+    all_unif = bool(np.all(m_d == 1.0))
     w_base = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
     P_dm = np.maximum(C_leaf, 0.0) / np.maximum(N_d[:, None], 1.0)
 
@@ -109,7 +150,11 @@ def stage1_cauchy_donor_offsets(
             si = int(s_val)
             d_in = np.where(batch_strata == s_val)[0]
             if len(d_in) >= 2:
-                om_s = np.mean(P_dm[d_in], axis=0)
+                if all_unif:
+                    om_s = np.mean(P_dm[d_in], axis=0)
+                else:
+                    ms = m_d[d_in]
+                    om_s = (ms / max(float(np.sum(ms)), 1e-30)) @ P_dm[d_in]
                 om_sum = float(np.sum(om_s))
                 if om_sum > 1e-12:
                     om_s /= om_sum
@@ -164,9 +209,16 @@ def stage1_cauchy_donor_offsets(
         for s_val in np.unique(batch_strata):
             d_in = np.where(batch_strata == s_val)[0]
             if len(d_in) >= 2:
-                s_hat[d_in] -= float(np.median(s_hat[d_in]))
+                ms = m_d[d_in]
+                if all_unif or np.all(ms == ms[0]):
+                    s_hat[d_in] -= float(np.median(s_hat[d_in]))
+                else:
+                    s_hat[d_in] -= _weighted_median_interp(s_hat[d_in], ms)
     else:
-        s_hat -= float(np.median(s_hat))
+        if all_unif or np.all(m_d == m_d[0]):
+            s_hat -= float(np.median(s_hat))
+        else:
+            s_hat -= _weighted_median_interp(s_hat, m_d)
     return np.log(np.maximum(N_d, 1.0)) + s_hat
 
 
