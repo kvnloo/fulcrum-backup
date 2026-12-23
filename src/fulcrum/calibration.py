@@ -87,6 +87,29 @@ def _block_permutation_plan(
         return "within_block", groups, blk_inv
 
 
+def _label_symmetry_info(
+    U_base: np.ndarray, unit_codes: np.ndarray, groups: list[np.ndarray]
+) -> tuple[int, tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    """Global stratum-preserving label-relabeling symmetry group for q >= 2 affine-simplex omnibus designs."""
+    q = U_base.shape[1] if U_base.ndim == 2 else 0
+    K = int(unit_codes.max()) + 1 if unit_codes.size > 0 else 0
+    if q < 2 or K != q + 1:
+        return 1, (), ()
+    first_idx = [int(np.flatnonzero(unit_codes == c)[0]) for c in range(K)]
+    s_aff = np.linalg.svd(np.column_stack([np.ones(K), _scale_norm_mat(U_base)[first_idx]]), compute_uv=False)
+    if s_aff.size < K or float(s_aff[-1]) <= np.finfo(np.float64).eps * K * max(float(s_aff[0]), 1.0):
+        return 1, (), ()
+    by_prof: dict[tuple[int, ...], list[int]] = {}
+    for c in range(K):
+        by_prof.setdefault(tuple(int(np.sum(unit_codes[grp] == c)) for grp in groups), []).append(c)
+    sym_size = math.prod(math.factorial(len(m)) for m in by_prof.values() if len(m) > 1)
+    if sym_size <= 1:
+        return 1, (), ()
+    pools = tuple(tuple(sorted(m)) for m in by_prof.values())
+    cid_map = {c: cid for cid, pool in enumerate(pools) for c in pool}
+    return sym_size, tuple(cid_map[c] for c in range(K)), pools
+
+
 def exact_permutation_space_info(
     x_target: np.ndarray,
     batch_strata: np.ndarray | None,
@@ -98,7 +121,8 @@ def exact_permutation_space_info(
     Returns exact arbitrary-precision counts:
       - b_exact: total distinct labeled permutations in the stratified group (0 if non-discrete/unstratifiable)
       - neg_symmetric: True iff 1-DoF global negation (2*mean(u) - u) preserves the multiset in every stratum
-      - b_orbit: exact number of distinct two-sided equivalence classes (b_exact // 2 if neg_symmetric else b_exact)
+      - label_sym_size: order of the global stratum-preserving label-relabeling symmetry group for q >= 2 affine-simplex designs
+      - b_orbit: exact number of distinct equivalence classes (b_exact // 2 if neg_symmetric else b_exact // label_sym_size)
       - b_nontrivial: exact number of non-trivial null orbits excluding the observed orbit (max(b_orbit - 1, 0))
       - p_min_attainable: exact combinatorial minimum attainable permutation p-value (1 / b_orbit if discrete else 0.0)
     """
@@ -109,6 +133,7 @@ def exact_permutation_space_info(
         return {
             "b_exact": 0,
             "neg_symmetric": False,
+            "label_sym_size": 1,
             "b_orbit": 0,
             "b_nontrivial": 0,
             "p_min_attainable": 0.0,
@@ -121,6 +146,7 @@ def exact_permutation_space_info(
         return {
             "b_exact": 0,
             "neg_symmetric": False,
+            "label_sym_size": 1,
             "b_orbit": 0,
             "b_nontrivial": 0,
             "p_min_attainable": 0.0,
@@ -161,28 +187,14 @@ def exact_permutation_space_info(
                     neg_sym = False
                     break
 
-    sym_order = 2 if neg_sym else 1
-    if (not is_1d) and total >= 2:
-        # Exact label-symmetry subgroup order |G_sym| for q >= 2 omnibus designs:
-        # two category codes are interchangeable across all strata iff their stratum count profiles match identically.
-        uniq_codes = np.unique(unit_codes)
-        profiles: dict[tuple[int, ...], int] = {}
-        for uc in uniq_codes:
-            prof = tuple(int(np.sum(unit_codes[grp] == uc)) for grp in groups)
-            profiles[prof] = profiles.get(prof, 0) + 1
-        g_ord = 1
-        for mult_c in profiles.values():
-            if mult_c > 1:
-                g_ord *= math.factorial(mult_c)
-        if g_ord > 1 and total % g_ord == 0:
-            sym_order = g_ord
-
-    b_orbit = total // sym_order
+    label_sym_size = _label_symmetry_info(U_base, unit_codes, groups)[0] if ((not is_1d) and total >= 2) else 1
+    b_orbit = (total // 2) if neg_sym else (total // label_sym_size)
     b_nontrivial = max(b_orbit - 1, 0)
     p_min = 0.0 if b_orbit > 10**18 else (1.0 / float(b_orbit) if b_orbit > 0 else 0.0)
     return {
         "b_exact": int(total),
         "neg_symmetric": bool(neg_sym),
+        "label_sym_size": int(label_sym_size),
         "b_orbit": int(b_orbit),
         "b_nontrivial": int(b_nontrivial),
         "p_min_attainable": float(p_min),
@@ -253,8 +265,7 @@ class StratifiedPermutationStream:
         self.blk_inv = info["blk_inv"]
         self.neg_symmetric = bool(info["neg_symmetric"])
         self.b_nontrivial = int(info["b_nontrivial"])
-        _raw_enum = int(info["b_exact"]) // (2 if info["neg_symmetric"] else 1)
-        self.b_enum_total = max(_raw_enum - 1, 0)
+        self.b_enum_total = self.b_nontrivial
 
         if self.mode == "between_block":
             n_blks = int(self.blk_inv.max()) + 1
@@ -263,12 +274,66 @@ class StratifiedPermutationStream:
         else:
             self.U_base = X2.copy()
 
+        self.label_sym_size = int(info.get("label_sym_size", 1))
+        self._class_of: tuple[int, ...] = ()
+        self._class_pools: tuple[tuple[int, ...], ...] = ()
+        self._sym_pools: tuple[tuple[int, ...], ...] = ()
+        self._base_codes: np.ndarray | None = None
+        self._code_rows: np.ndarray | None = None
+        self._codes_u8 = False
+        self._active_grp_codes: list[tuple[np.ndarray, np.ndarray]] = []
+        if self.label_sym_size > 1:
+            t_codes = _encode_target_rows(self.U_base)
+            _, self._class_of, self._class_pools = _label_symmetry_info(self.U_base, t_codes, self.groups)
+            self._sym_pools = tuple(p for p in self._class_pools if len(p) > 1)
+            K = int(t_codes.max()) + 1
+            self._codes_u8 = K <= 256
+            self._base_codes = t_codes.astype(np.uint8) if self._codes_u8 else t_codes
+            self._code_rows = np.array(
+                [self.U_base[int(np.flatnonzero(t_codes == c)[0])] for c in range(K)], dtype=np.float64
+            )
+            self._active_grp_codes = [
+                (grp, self._base_codes[grp])
+                for grp in self.groups
+                if len(grp) > 1 and np.any(self._base_codes[grp] != self._base_codes[grp[0]])
+            ]
         self.mean_u = float(np.mean(self.U_base[:, 0])) if self.neg_symmetric else 0.0
-        self.seen: set[tuple] = {self._canon_key(self.U_base)}
+        self.seen: set[tuple | bytes] = {
+            self._canon_codes_key(self._base_codes) if self._base_codes is not None else self._canon_key(self.U_base)
+        }
         self.n_emitted = 0
         self.exact_complete = self.b_nontrivial <= 0
 
-    def _canon_key(self, U_arr: np.ndarray) -> tuple:
+    _ID_LUT = bytes(range(256))
+
+    def _canon_codes_key(self, codes: np.ndarray) -> bytes:
+        if self._codes_u8:
+            raw = codes.tobytes() if codes.dtype == np.uint8 else codes.astype(np.uint8).tobytes()
+            lut = bytearray(self._ID_LUT)
+            for pool in self._sym_pools:
+                present = sorted((pos, c) for c in pool if (pos := raw.find(c)) >= 0)
+                for dst, (_, src) in zip(pool, present):
+                    lut[src] = dst
+            return raw.translate(lut)
+        lut_arr = np.arange(len(self._class_of), dtype=np.int64)
+        for pool in self._sym_pools:
+            present = sorted((int(nz[0]), c) for c in pool if (nz := np.flatnonzero(codes == c)).size)
+            for dst, (_, src) in zip(pool, present):
+                lut_arr[src] = dst
+        return lut_arr[codes].tobytes()
+
+    def _materialize_codes(self, code_list: list) -> np.ndarray:
+        if not code_list:
+            return np.empty((0, self.D, self.q), dtype=np.float64)
+        assert self._code_rows is not None
+        codes_mat = np.asarray(code_list, dtype=np.uint8 if self._codes_u8 else np.intp)
+        if self.mode == "between_block":
+            codes_mat = codes_mat[:, self.blk_inv]
+        return self._code_rows[codes_mat]
+
+    def _canon_key(self, U_arr: np.ndarray) -> tuple | bytes:
+        if self.label_sym_size > 1:
+            return self._canon_codes_key(_encode_target_rows(U_arr))
         Un = _scale_norm_mat(U_arr)
         if self.neg_symmetric:
             u = Un[:, 0]
@@ -279,6 +344,50 @@ class StratifiedPermutationStream:
         return tuple(np.round(Un.ravel(), 6).tolist())
 
     def _enumerate_remaining(self) -> np.ndarray:
+        if self.label_sym_size > 1:
+            assert self._base_codes is not None
+            t_codes = self._base_codes
+            pos_in_pool = {c: i for pool in self._class_pools for i, c in enumerate(pool)}
+            unit_grp, rem, grp_keys = [0] * len(t_codes), [], []
+            for gi, grp in enumerate(self.groups):
+                ug, cg = np.unique(t_codes[grp], return_counts=True)
+                rem.append({int(u): int(c) for u, c in zip(ug, cg)})
+                grp_keys.append([int(u) for u in ug])
+                for pos_u in grp:
+                    unit_grp[int(pos_u)] = gi
+            buf = t_codes.tolist()
+            active = [i for i in range(len(t_codes)) if len(grp_keys[unit_grp[i]]) > 1]
+            nf_arr = [0] * len(self._class_pools)
+            accepted_sym: list[list[int]] = []
+            seen, use_u8 = self.seen, self._codes_u8
+
+            def _rec(k: int) -> None:
+                if k == len(active):
+                    key = bytes(buf) if use_u8 else np.asarray(buf, dtype=np.int64).tobytes()
+                    if key not in seen:
+                        seen.add(key)
+                        accepted_sym.append(buf.copy())
+                    return
+                pos = active[k]
+                gi = unit_grp[pos]
+                r_g = rem[gi]
+                for c in grp_keys[gi]:
+                    cid, pi = self._class_of[c], pos_in_pool[c]
+                    if r_g[c] <= 0 or pi > nf_arr[cid]:
+                        continue
+                    inc = int(pi == nf_arr[cid])
+                    r_g[c] -= 1
+                    buf[pos] = c
+                    nf_arr[cid] += inc
+                    _rec(k + 1)
+                    nf_arr[cid] -= inc
+                    r_g[c] += 1
+
+            _rec(0)
+            self.n_emitted += len(accepted_sym)
+            self.exact_complete = True
+            return self._materialize_codes(accepted_sym)
+
         t_codes = _encode_target_rows(self.U_base)
         code_to_row: dict[int, np.ndarray] = {}
         for idx_u, cd in enumerate(t_codes):
@@ -314,8 +423,38 @@ class StratifiedPermutationStream:
         if self.n_emitted + n_want > (self.b_enum_total // 2):
             return self._enumerate_remaining(), True
 
-        plist: list[np.ndarray] = []
         max_tries = max(n_want * 25, 2000)
+        if self.label_sym_size > 1:
+            assert self._base_codes is not None
+            base_c, active_grps = self._base_codes, self._active_grp_codes
+            single_full = len(active_grps) == 1 and len(active_grps[0][0]) == len(base_c)
+            accepted: list[np.ndarray] = []
+            seen, rng, canon = self.seen, self.rng, self._canon_codes_key
+            for _ in range(max_tries):
+                if single_full:
+                    p_codes = rng.permutation(base_c)
+                else:
+                    p_codes = base_c.copy()
+                    for grp, gbc in active_grps:
+                        p_codes[grp] = rng.permutation(gbc)
+                key = canon(p_codes)
+                if key not in seen:
+                    seen.add(key)
+                    accepted.append(p_codes)
+                    if len(accepted) >= n_want:
+                        break
+            self.n_emitted += len(accepted)
+            if self.n_emitted >= self.b_enum_total:
+                self.exact_complete = True
+            elif len(accepted) < n_want:
+                rem = self._enumerate_remaining()
+                if not accepted:
+                    return rem, True
+                drawn = self._materialize_codes(accepted)
+                return (np.concatenate([drawn, rem], axis=0) if rem.shape[0] > 0 else drawn), True
+            return self._materialize_codes(accepted), self.exact_complete
+
+        plist: list[np.ndarray] = []
         for _ in range(max_tries):
             Up = self.U_base.copy()
             for grp in self.groups:

@@ -4073,22 +4073,23 @@ def test_v0120_r2_nullable_na_raises_value_error():
 
 
 def test_v0120_r3_2222_stopping_rule_uses_raw_stream_count():
-    """q >= 2 omnibus designs with b_orbit < b_enum_total must pass b_enum_total to the stopping rule (no premature zero mc_se_q)."""
+    """q >= 2 omnibus designs deduplicate canonical orbits cleanly: exact exhaustion gives mc_se_q == 0 and partial budgets keep mc_se_q > 0."""
     rg = np.random.default_rng(12031)
     D, n_per = 8, 40
-    # 2-2-2-2 balanced 4-group design: b_exact = 2520, b_orbit = 105, b_enum_total = 2519!
+    # 2-2-2-2 balanced 4-group design: b_exact = 2520, label_sym_size = 24, b_orbit = 105, b_nontrivial = 104.
     Z = np.vstack([rg.normal(0.0, 1.0, (n_per, 4)) for _ in range(D)]).astype(np.float32)
     dl = np.concatenate([np.full(n_per, f"D{d:02d}") for d in range(D)])
     m = pd.DataFrame({"grp": pd.Categorical(["A", "A", "B", "B", "C", "C", "D", "D"])}, index=[f"D{d:02d}" for d in range(D)])
-    # Plant a modest 1-leaf boundary shift so self-stopping must not terminate at B=128 with fpc=0!
     Z[:2 * n_per, 0] += 1.6
     r = fl.fit_arrays(Z, dl, m, design="~ grp", contrast="grp", align="none", test_intrinsic=False, seed=0, device="cpu")
     assert r.p_min_attainable == pytest.approx(1.0 / 105.0)
-    # With b_enum_total=2519, either it actually enumerates all 2519 raw draws (mc_se_q == 0),
-    # OR if it stops before 2519 it MUST report strictly positive mc_se_q (never fpc=0 at B=128)!
-    if r.n_draws_used < 2519:
-        assert r.mc_se_q > 0.0
-        assert r.n_draws_used > 128
+    # Default budget (B_0=128 > 104 // 2) exhausts all 104 non-trivial canonical orbits exactly.
+    assert r.n_draws_used == 104
+    assert r.mc_se_q == 0.0
+    # Partial budget strictly below exact exhaustion must report strictly positive mc_se_q.
+    r_sub = fl.fit_arrays(Z, dl, m, design="~ grp", contrast="grp", align="none", test_intrinsic=False, n_draws=32, seed=0, device="cpu")
+    assert r_sub.n_draws_used == 32
+    assert r_sub.mc_se_q > 0.0
 
 
 def test_v0120_r7_large_d_peer_selection_cluster_relabel_invariant():
