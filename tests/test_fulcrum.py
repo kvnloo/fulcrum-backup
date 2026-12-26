@@ -4571,7 +4571,7 @@ def test_v0140_truthful_n_draws_capped_flag():
 
 
 def test_omnibus_q_ge_2_with_counts_emits_depth_warning():
-    """Multi-DOF omnibus contrasts with raw counts equalize depth for all q >= 1 (0 DA FP on structured 3-group depth gap) and warn on linear expression fallback."""
+    """Multi-DOF omnibus contrasts with raw counts equalize depth and use hierarchical StateTest (0 DA & 0 state FP, no linear fallback warning)."""
     import warnings
     rng = np.random.default_rng(19)
     n_per = 120
@@ -4594,10 +4594,12 @@ def test_omnibus_q_ge_2_with_counts_emits_depth_warning():
         warnings.simplefilter("always")
         r = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_cnt, test_intrinsic=True, device="cpu", seed=0)
     assert r.n_leaves >= 2
+    assert r.states is not None and r.intrinsic is None
     assert int(r.da_sig.sum()) == 0
+    assert int(r.state_sig.sum()) == 0
     msgs = [str(w.message) for w in wrec if issubclass(w.category, UserWarning)]
     assert not any("without depth thinning" in m.lower() for m in msgs), f"Unexpected v0.14.0 no-equalization warning: {msgs}"
-    assert any("1-DOF" in m or "multi-DOF" in m for m in msgs), f"Missing multi-DOF linear-expression warning; got: {msgs}"
+    assert not any("linear expression fallback" in m.lower() for m in msgs), f"Unexpected multi-DOF linear-expression fallback warning: {msgs}"
 
 def test_v0150_eb_wakefield_rank_subtle_gradient():
     """Unified Smyth-EB multi-scale Wakefield posterior expected effect ranks a subtle within-lineage continuous gradient cleanly."""

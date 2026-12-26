@@ -780,3 +780,63 @@ def test_reproject_onto_manifold_scale_invariant_e2e():
     assert int(np.sum(r1.da_sig != r2.da_sig)) == 0
     np.testing.assert_allclose(r1.da_fdr, r2.da_fdr, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(r1.da_lfc, r2.da_lfc, rtol=1e-4, atol=1e-4)
+
+
+def test_multidof_states_table_alike_gl_invariant():
+    """Within-community States.table(fair=True) + depth.alike() is strictly GL(q)/reference-level invariant on unbalanced (3, 5, 7) unequal-depth/cell-count cohorts."""
+    from fulcrum import expression as ex
+    rng = np.random.default_rng(31)
+    D, G = 15, 120
+    arm = np.r_[np.zeros(3, int), np.ones(5, int), np.full(7, 2, int)]
+    n_per = np.where(arm == 2, 90, np.where(arm == 1, 50, 35))
+    donor = np.repeat(np.arange(D, dtype=np.int64), n_per)
+    leaf = rng.integers(0, 2, size=len(donor))
+    base = rng.lognormal(-0.5, 0.8, size=G)
+    p = base / base.sum()
+    depth = np.where(arm[donor] == 2, 2400.0, np.where(arm[donor] == 1, 1400.0, 800.0))
+    X = sp.csr_matrix(rng.poisson(p[None, :] * depth[:, None]).astype(np.int32))
+    X0 = np.ones((D, 1))
+    X_A = np.column_stack([(arm == 1).astype(float), (arm == 2).astype(float)])
+    X_C = np.column_stack([(arm == 0).astype(float), (arm == 1).astype(float)])
+    X_gl = X_A @ np.array([[1.7, -0.9], [0.4, 2.5]]) + np.array([3.0, -2.0])
+    outs = []
+    for X_in in (X_A, X_C, X_gl):
+        Xc = ex._canonical_target_matrix(X_in)
+        refs = ex.References(Xc, np.zeros(D), 0.1, np.random.default_rng(5), q_dim=2)
+        st = ex.States(X, donor, leaf, np.array([[0, 1]], dtype=np.int64), X0, Xc, refs, seed=0, threads=1, q_dim=2)
+        outs.append(st.statistics()[0])
+    np.testing.assert_array_equal(outs[1], outs[0])
+    np.testing.assert_array_equal(outs[2], outs[0])
+
+
+def test_multidof_3group_qc_filtered_depth_null_calibrated():
+    """3-group QC-filtered 3x depth-confounded null stays calibrated for both DA and hierarchical expression (previously 55-100% expr FP on linear fallback)."""
+    da_hits = expr_hits = 0
+    for s in range(8):
+        rng = np.random.default_rng(9100 + s)
+        D, n_cells, n_genes, n_types = 15, 200, 400, 4
+        arm = np.repeat([0, 1, 2], 5)
+        base = rng.lognormal(-0.5, 1.0, size=n_genes)
+        profile = base[None, :] * np.exp(rng.normal(0.0, 1.2, (n_types, n_genes)) * (rng.random((n_types, n_genes)) < 0.25))
+        donor_bio = np.exp(rng.normal(0.0, 0.15, (D, n_genes)))
+        donor_raw = np.repeat(np.arange(D), int(n_cells * 1.8))
+        kind_raw = rng.choice(n_types, size=len(donor_raw), p=[0.35, 0.30, 0.25, 0.10])
+        lam = 650.0 * np.array([1.0, 1.4, 0.8, 1.8])[kind_raw] * np.array([1.0, 1.0, 3.0])[arm][donor_raw] * rng.lognormal(0.0, 0.65, len(donor_raw))
+        p = profile[kind_raw] * donor_bio[donor_raw]
+        p /= p.sum(axis=1, keepdims=True)
+        C = rng.poisson(p * lam[:, None]).astype(np.int32)
+        passes = (C.sum(axis=1) >= 350) & ((C > 0).sum(axis=1) >= 40)
+        C, donor = C[passes], donor_raw[passes]
+        idx = np.concatenate([np.flatnonzero(donor == d)[:n_cells] for d in range(D)])
+        C, donor = C[idx], donor[idx]
+        H = np.log1p(C / np.maximum(C.sum(axis=1, keepdims=True), 1.0) * 1e4)
+        H -= H.mean(axis=0, keepdims=True)
+        U, S, _ = np.linalg.svd(H, full_matrices=False)
+        Z = (U[:, :10] * S[:10]).astype(np.float32)
+        names = np.array([f"D{d:02d}" for d in range(D)])
+        meta = pd.DataFrame({"grp": pd.Categorical(["A"] * 5 + ["B"] * 5 + ["C"] * 5)}, index=names)
+        r = fulcrum.fit_arrays(Z, names[donor], meta, design="~ grp", contrast="grp", X_expr=sp.csr_matrix(C), test_intrinsic=True, align="auto", seed=0, device="cpu")
+        assert r.states is not None and r.intrinsic is None
+        da_hits += int(r.da_sig.any())
+        expr_hits += int(r.state_sig.any())
+    assert da_hits <= 2 and expr_hits <= 2, f"3-group depth-null FPR too high: DA={da_hits}/8, EXPR={expr_hits}/8"

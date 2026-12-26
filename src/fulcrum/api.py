@@ -47,7 +47,7 @@ class FulcrumResult:
     state_fdr: np.ndarray | None = None        # (N,) cell-level family-wise p-value of a change of expression (linear test: BH q-value)
     state_sig: np.ndarray | None = None        # (N,) bool significant changes of expression (state_fdr <= alpha)
     state_mag: np.ndarray | None = None        # (N,) expected standard deviation of the genes' log2 fold-changes (linear test: size of the shift)
-    intrinsic: IntrinsicShiftResult | None = None  # the linear test: contrasts with several degrees of freedom, and values that are not counts
+    intrinsic: IntrinsicShiftResult | None = None  # the linear test: values that are not counts (allow_non_count=True)
     gene_names: np.ndarray | None = None
     p_min_attainable: float = 0.0   # Exact minimum attainable permutation p-value (1 / b_orbit for discrete designs)
     design_underpowered_for_alpha: bool = False  # True when p_min_attainable > alpha
@@ -62,12 +62,12 @@ class FulcrumResult:
     intrinsic_skipped_reason: str | None = None
     state_doubt: np.ndarray | None = None      # (N,) probability that the expression of the cell's population did not change
     state_community: np.ndarray | None = None  # (N,) the changed community a called cell belongs to, -1 elsewhere
-    states: StateChanges | None = None         # changed communities and their genes (contrasts with one degree of freedom)
+    states: StateChanges | None = None         # changed communities and their genes (count matrices, q >= 1)
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
         """The top_n genes with the strongest evidence for every changed community, each gene where it most probably changed (community, gene, lfc, evidence: the logarithm of the odds that it
-        changed there, fdr). From the linear test, that is for a contrast with several degrees of freedom or values that are not counts: the top_n genes over all populations (gene, tstat, lfc,
-        pval, fdr). Genes without names are called gene_0, gene_1 and so on."""
+        changed there, fdr; lfc is 0 for multi-DOF omnibus contrasts). From the linear test (values that are not counts with allow_non_count=True): the top_n genes over all populations
+        (gene, tstat, lfc, pval, fdr). Genes without names are called gene_0, gene_1 and so on."""
         if self.states is not None:
             df = self.states.genes.groupby("community", sort=False).head(top_n).reset_index(drop=True)
             at = df["gene"].to_numpy(dtype=np.int64)
@@ -303,10 +303,10 @@ def fit_arrays(
     Pass sample_blocks (length D, aligned with sample_meta or unique sample IDs) for nested/repeated-measures designs.
     When n_draws=None (default), uses exact sequential self-stopping draws (or self-stopping wild cluster bootstrap on finite designs).
 
-    X_expr: counts, cells x genes: whole numbers (if an estimate of ambient RNA was taken away, first round them up or down at random). With them both sides of a contrast with one degree of
-    freedom are compared at the same sequencing depth and with the same numbers of cells per donor (fulcrum.depth), whether or not changes of expression are asked for (test_intrinsic,
-    fulcrum.expression). Values that are not counts, and contrasts with several degrees of freedom, have a linear test (fulcrum.intrinsic); exposure_norm, and n_draws as far as expression is
-    concerned, belong to that test.
+    X_expr: counts, cells x genes: whole numbers (if an estimate of ambient RNA was taken away, first round them up or down at random). With them all arms of any contrast (q >= 1) are
+    compared at the same sequencing depth and with the same numbers of cells per donor (fulcrum.depth), whether or not changes of expression are asked for (test_intrinsic,
+    fulcrum.expression). Values that are not counts (with allow_non_count=True) use the linear test (fulcrum.intrinsic); exposure_norm, and n_draws as far as expression is concerned,
+    belong to that test.
     """
     t0 = time.perf_counter()
     if align not in ("auto", "none"):
@@ -404,7 +404,7 @@ def fit_arrays(
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
 
-    # 1. Deterministic label-blind quantization T_0; equal-depth & equal-cell-count matching for all q >= 1 count contrasts
+    # 1. Deterministic label-blind quantization T_0; equal-depth & equal-cell-count matching and hierarchical count expression for all q >= 1 count contrasts
     qm0 = build_quantized_manifold(Z, donor_labels, device=device)
     qm = qm0
     if X_expr is not None and not sp.issparse(X_expr) and not isinstance(X_expr, (np.ndarray, CompactCSR)):
@@ -414,16 +414,9 @@ def fit_arrays(
     else:
         _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
     counted_depth = X_expr is not None and not _is_nc
-    counted_state = counted_depth and len(target_cols) == 1
+    counted_state = counted_depth
     if _is_nc and not test_intrinsic:
         warnings.warn(f"Abundance is compared without bringing the donors to the same sequencing depth, because the {_nc_reason}.", UserWarning, stacklevel=2)
-    elif counted_depth and test_intrinsic and len(target_cols) >= 2:
-        warnings.warn(
-            "Equal-depth thinning applies to all q >= 1 count contrasts; "
-            "the hierarchical count expression test applies to 1-DOF contrasts, so multi-DOF omnibus contrasts use the linear expression fallback.",
-            UserWarning,
-            stacklevel=2,
-        )
     fewer, test, looks = None, None, 1
     if counted_depth:
         X_expr = in_rows(X_expr)
@@ -435,7 +428,7 @@ def fit_arrays(
             _COMPACT_LOOKS.reset(_ctok)
         looks = 1 if fewer is None else LOOKS
         if counted_state and test_intrinsic:
-            test = StateTest(X_expr, qm0.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
+            test = StateTest(X_expr, qm0.donor_codes, X, target_cols, strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
     _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm0.donor_names)
     counts, looked = X_expr, []
     for look in reversed(range(looks)):                              # exchangeable equal-depth looks projected onto the fixed deterministic tree T_0

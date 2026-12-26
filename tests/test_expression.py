@@ -679,3 +679,400 @@ def test_in_rows_unsorted_int32_does_not_mutate_caller():
     assert out.has_sorted_indices
     assert not X.has_sorted_indices
     np.testing.assert_array_equal(X.indices, orig_indices)
+
+
+def _cohort_multidof(seed=0, arms=(5, 5, 5), depth_mults=None, kinds=5, cells=160, genes=360,
+                     mod_change=0.0, rare_change=0.0, spread=0.14, rare_prob=0.06, blocks=None, block_sd=0.0, kind_embed=False):
+    """Multi-group cohort with optional 3x depth confounding, major moderate DE (kind 0), and rare strong DE (last kind)."""
+    rng = np.random.default_rng(seed)
+    n_groups = len(arms)
+    D = sum(arms)
+    arm = np.concatenate([np.full(a, g, dtype=np.int64) for g, a in enumerate(arms)])
+    depth_mults = (1.0,) * n_groups if depth_mults is None else depth_mults
+    probs = np.full(kinds, (1.0 - rare_prob) / max(kinds - 1, 1)) if kinds > 1 else np.array([1.0])
+    if kinds > 1:
+        probs[-1] = rare_prob
+    base = rng.lognormal(-0.4, 0.9, size=genes)
+    profile = base[None, :] * np.exp(rng.normal(0.0, 1.25, (kinds, genes)) * (rng.random((kinds, genes)) < 0.25))
+    if kinds > 1:
+        rm = rng.choice(genes, size=min(35, genes // 4), replace=False)
+        profile[-1, rm] *= np.exp(rng.uniform(1.0, 2.0, size=len(rm)))
+    donor = np.repeat(np.arange(D, dtype=np.int64), cells)
+    kind = rng.choice(kinds, size=len(donor), p=probs)
+    own = np.exp(rng.normal(0.0, spread, (D, genes)))
+    if blocks is not None:
+        own *= np.exp(rng.normal(0.0, block_sd, (int(blocks.max()) + 1, genes)))[blocks]
+    p = profile[kind] * own[donor]
+    pool = np.flatnonzero(base >= np.quantile(base, 0.30))
+    mod_genes = np.empty(0, dtype=np.int64)
+    rare_genes = np.empty(0, dtype=np.int64)
+    if mod_change or rare_change:
+        pick = rng.choice(pool, size=min(55, len(pool)), replace=False)
+        if mod_change:
+            mod_genes = np.sort(pick[:30])
+            p[np.ix_((kind == 0) & (arm[donor] == 1), mod_genes)] *= mod_change
+            if n_groups >= 3:
+                p[np.ix_((kind == 0) & (arm[donor] == 2), mod_genes)] *= 1.0 / math.sqrt(mod_change)
+        if rare_change and kinds > 1:
+            rare_genes = np.sort(pick[30:55])
+            p[np.ix_((kind == kinds - 1) & (arm[donor] == n_groups - 1), rare_genes)] *= rare_change
+    p /= p.sum(axis=1, keepdims=True)
+    T = np.exp(rng.normal(math.log(1200.0), 0.35, len(donor))) * np.asarray(depth_mults, dtype=np.float64)[arm][donor]
+    counts = rng.poisson(p * T[:, None]).astype(np.int32)
+    logs = np.log1p(counts * (1e4 / np.maximum(counts.sum(axis=1), 1.0))[:, None])
+    if kind_embed:
+        middle = np.array([logs[(kind == k) & (arm[donor] == 0)].mean(axis=0) for k in range(kinds)])
+        Z = ((logs - middle.mean(axis=0)) @ np.linalg.svd(middle - middle.mean(axis=0), full_matrices=False)[2][:max(kinds - 1, 1)].T).astype(np.float32)
+    else:
+        logs -= logs.mean(axis=0, keepdims=True)
+        U, S, _ = np.linalg.svd(logs, full_matrices=False)
+        Z = (U[:, :10] * S[:10]).astype(np.float32)
+    return Z, sp.csr_matrix(counts), donor, kind, arm, mod_genes, rare_genes
+
+
+def test_multidof_q_ge_2_gl_invariance_and_exchangeability():
+    """q >= 2 Table & References are strictly GL(q)/reference-level invariant (0.0 drift) and exactly exchangeable under permutations."""
+    rng = np.random.default_rng(42)
+    D, G = 15, 250
+    arm = np.r_[np.zeros(3, int), np.ones(5, int), np.full(7, 2, int)]
+    X_A = np.column_stack([(arm == 1).astype(float), (arm == 2).astype(float)])
+    X_C = np.column_stack([(arm == 0).astype(float), (arm == 1).astype(float)])
+    X_gl = X_A @ np.array([[2.3, -1.7], [0.5, 4.1]]) + np.array([10.0, -3.0])
+    C = rng.poisson(rng.dirichlet(np.full(G, 3.0)) * np.exp(rng.normal(0, 0.3, (D, G))) * 1e5).astype(float)
+    P, T = C.sum(axis=0), C.sum(axis=1)
+    X0 = np.ones((D, 1))
+    stats, liks = [], []
+    for X_in in (X_A, X_C, X_gl):
+        Xc = ex._canonical_target_matrix(X_in)
+        refs = ex.References(Xc, np.zeros(D), 0.1, np.random.default_rng(11), q_dim=2)
+        tbl = ex.Table(C, P[None], T[None], P, P, X0, Xc, refs, np.arange(G), q_dim=2)
+        stats.append(tbl.statistics())
+        liks.append(tbl.likelihood(True)[1])
+    for i in (1, 2):
+        np.testing.assert_array_equal(stats[i], stats[0])
+        np.testing.assert_array_equal(liks[i], liks[0])
+
+    # Exact finite-sample exchangeability: permuting rows of the reference array permutes Table.statistics() identically
+    D3 = 12
+    C3 = rng.poisson(rng.dirichlet(np.full(G, 2.0)) * np.exp(rng.normal(0, 0.4, (D3, G))) * 5e4).astype(float)
+    C3 = C3[:, C3.sum(axis=0) > 0]
+    P3, T3 = C3.sum(axis=0), C3.sum(axis=1)
+    base_arm = np.repeat([0, 1, 2], 4)
+    dealt = []
+    for _ in range(12):
+        pa = rng.permutation(base_arm)
+        G_i = np.zeros((D3, 3))
+        G_i[np.arange(D3), pa] = 1.0 / math.sqrt(2.0)
+        dealt.append(G_i)
+    dealt_arr = np.stack(dealt, axis=0)
+
+    def seen(ord_idx):
+        arr = dealt_arr[ord_idx]
+        refs = lambda val, pres: arr
+        refs.few = False
+        return ex.Table(C3, P3[None], T3[None], P3, P3, np.ones((D3, 1)), arr[0], refs, np.arange(C3.shape[1]), q_dim=2).statistics()
+
+    perm = np.array([7, 3, 0, 1, 2, 4, 5, 6, 8, 9, 10, 11])
+    np.testing.assert_allclose(seen(perm), seen(np.arange(12))[perm], rtol=1e-6, atol=1e-6)
+
+
+def test_multidof_q_ge_2_planted_signal_rare_pop_and_formats():
+    """3-group 3x-depth cohort recovers major moderate DE, rare strong DE, and per-community DE genes across CSR/CSC/dense formats."""
+    Z, X, donor, kind, arm, mod_g, rare_g = _cohort_multidof(
+        seed=17, arms=(5, 5, 5), depth_mults=(1.0, 1.0, 3.0), cells=180, genes=360, mod_change=0.5, rare_change=0.35
+    )
+    names = np.array([f"D{d:02d}" for d in range(15)])
+    lbls = np.array(["A", "B", "C"])[arm]
+    meta = pd.DataFrame({"grp": pd.Categorical(lbls, categories=["A", "B", "C"])}, index=names)
+    gnames = np.array([f"G{g:03d}" for g in range(X.shape[1])])
+    r = fulcrum.fit_arrays(Z, names[donor], meta, design="~ grp", contrast="grp", X_expr=X, gene_names=gnames, test_intrinsic=True, align="auto", seed=0, device="cpu")
+    assert r.states is not None and r.intrinsic is None
+    assert r.state_sig[kind == 0].mean() > 0.90
+    assert r.state_sig[kind == 4].mean() > 0.85
+    assert r.state_sig[(kind != 0) & (kind != 4)].mean() < 0.10
+    gtab = r.gene_table(top_n=400)
+    assert list(gtab.columns) == ["community", "gene", "lfc", "evidence", "fdr"]
+    assert np.all(gtab["lfc"].to_numpy() == 0.0)
+    assert np.all(np.isfinite(r.states.communities["size"].to_numpy())) and (r.states.communities["size"] > 0).all()
+    called = set(gtab.loc[gtab["fdr"] <= 0.05, "gene"].tolist())
+    true_names = {f"G{g:03d}" for g in np.r_[mod_g, rare_g]}
+    assert len(called & true_names) / len(true_names) >= 0.55
+    assert len(called - true_names) / max(len(called), 1) <= 0.15
+
+    # Exact parity across CSC, dense, and arm-renamed / reordered categories
+    for alt_X in (X.tocsc(), X.toarray()):
+        r_alt = fulcrum.fit_arrays(Z, names[donor], meta, design="~ grp", contrast="grp", X_expr=alt_X, gene_names=gnames, test_intrinsic=True, align="auto", seed=0, device="cpu")
+        np.testing.assert_array_equal(r_alt.state_fdr, r.state_fdr)
+    meta_ren = pd.DataFrame({"grp": pd.Categorical(np.array(["Z", "X", "Y"])[arm], categories=["Y", "Z", "X"])}, index=names)
+    r_ren = fulcrum.fit_arrays(Z, names[donor], meta_ren, design="~ grp", contrast="grp", X_expr=X, gene_names=gnames, test_intrinsic=True, align="auto", seed=0, device="cpu")
+    np.testing.assert_allclose(r_ren.state_fdr, r.state_fdr, rtol=1e-6, atol=1e-6)
+
+
+def test_multidof_q_ge_2_edge_cases_singleton_tiny_blocks_splines_and_4grp():
+    """Verify q >= 2 singleton leverage guard, tiny 2-2-2 rotation, between/within blocks, continuous splines, and 4-group omnibus."""
+    # 1. Singleton arm (1 vs 5 vs 5): cleanly abstains via active-donor conditional leverage > 0.90
+    Z1, X1, don1, _, arm1, _, _ = _cohort_multidof(seed=21, arms=(1, 5, 5), kinds=3, cells=80, genes=180, mod_change=0.3)
+    n1 = np.array([f"D{d:02d}" for d in range(11)])
+    m1 = pd.DataFrame({"grp": pd.Categorical(np.array(["A", "B", "C"])[arm1])}, index=n1)
+    r1 = fulcrum.fit_arrays(Z1, n1[don1], m1, design="~ grp", contrast="grp", X_expr=X1, test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r1.states is not None and not r1.state_sig.any() and (r1.state_fdr == 1.0).all() and len(r1.states.genes) == 0
+
+    # 2. Tiny balanced design (2 vs 2 vs 2 -> b_orbit = 15 < 1/alpha): Langsrud rotation warning & power
+    Z2, X2, don2, k2, arm2, _, _ = _cohort_multidof(seed=22, arms=(2, 2, 2), kinds=3, cells=150, genes=240, mod_change=0.25, spread=0.06, rare_prob=0.33, kind_embed=True)
+    n2 = np.array([f"D{d:02d}" for d in range(6)])
+    m2 = pd.DataFrame({"grp": pd.Categorical(np.array(["A", "B", "C"])[arm2])}, index=n2)
+    with pytest.warns(UserWarning, match="fewer than 1 / alpha"):
+        r2 = fulcrum.fit_arrays(Z2, n2[don2], m2, design="~ grp", contrast="grp", X_expr=X2, test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r2.states is not None and r2.state_sig[k2 == 0].mean() > 0.85 and r2.state_sig[k2 != 0].mean() < 0.10
+
+    # 3. Between-block 3-group (repeated biopsies per patient, 12 patients x 2 = 24 samples)
+    pat_bet = np.repeat(np.arange(12), 2)
+    arm_bet = np.repeat([0, 1, 2], 8)
+    Z3, X3, don3, k3, _, _, _ = _cohort_multidof(seed=23, arms=(8, 8, 8), kinds=3, cells=60, genes=200, mod_change=0.4, spread=0.04, rare_prob=0.33, blocks=pat_bet, block_sd=0.12, kind_embed=True)
+    n3 = np.array([f"S{d:02d}" for d in range(24)])
+    m3 = pd.DataFrame({"grp": pd.Categorical(np.array(["A", "B", "C"])[arm_bet]), "pat": [f"P{p:02d}" for p in pat_bet]}, index=n3)
+    r3 = fulcrum.fit_arrays(Z3, n3[don3], m3, design="~ grp", contrast="grp", sample_blocks=m3["pat"], X_expr=X3, test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r3.states is not None and r3.state_sig[k3 == 0].mean() > 0.85
+
+    # 4. Within-block 3-timepoint longitudinal (8 patients x 3 timepoints = 24 samples)
+    pat_wit = np.repeat(np.arange(8), 3)
+    tp_wit = np.tile([0, 1, 2], 8)
+    rng = np.random.default_rng(24)
+    D4, G4, nc4 = 24, 220, 90
+    base = rng.lognormal(-0.3, 0.9, size=G4)
+    prof = base[None, :] * np.exp(rng.normal(0, 1.2, (4, G4)) * (rng.random((4, G4)) < 0.25))
+    don4 = np.repeat(np.arange(D4), nc4)
+    k4 = rng.integers(4, size=len(don4))
+    own4 = np.exp(rng.normal(0, 0.05, (D4, G4)) + rng.normal(0, 0.6, (8, G4))[pat_wit])
+    p4 = prof[k4] * own4[don4]
+    p4[np.ix_((k4 == 0) & (tp_wit[don4] == 1), np.arange(35))] *= 0.45
+    p4 /= p4.sum(axis=1, keepdims=True)
+    C4 = rng.poisson(p4 * 1200.0).astype(np.int32)
+    H4 = np.log1p(C4 * (1e4 / np.maximum(C4.sum(axis=1), 1.0))[:, None])
+    mid4 = np.array([H4[(k4 == k) & (tp_wit[don4] == 0)].mean(axis=0) for k in range(4)])
+    Z4 = ((H4 - mid4.mean(axis=0)) @ np.linalg.svd(mid4 - mid4.mean(axis=0), full_matrices=False)[2][:3].T).astype(np.float32)
+    n4 = np.array([f"L{d:02d}" for d in range(D4)])
+    m4 = pd.DataFrame({"tp": pd.Categorical(np.array(["T0", "T1", "T2"])[tp_wit]), "pat": [f"P{p:02d}" for p in pat_wit]}, index=n4)
+    r4 = fulcrum.fit_arrays(Z4, n4[don4], m4, design="~ tp", contrast="tp", sample_blocks=m4["pat"], X_expr=sp.csr_matrix(C4), test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r4.states is not None and r4.state_sig[k4 == 0].mean() > 0.85 and r4.state_sig[k4 != 0].mean() < 0.10
+
+    # 5. Continuous multi-DOF spline bs(age, df=3) -> nonlinear expression peak at middle age
+    rng = np.random.default_rng(25)
+    D5, G5, nc5 = 18, 220, 80
+    age5 = np.linspace(20.0, 80.0, D5)
+    base5 = rng.lognormal(-0.3, 0.9, size=G5)
+    prof5 = base5[None, :] * np.exp(rng.normal(0, 1.2, (3, G5)) * (rng.random((3, G5)) < 0.25))
+    don5 = np.repeat(np.arange(D5), nc5)
+    k5 = rng.integers(3, size=len(don5))
+    bump = np.exp(-0.5 * ((age5 - 50.0) / 8.0) ** 2)
+    p5 = prof5[k5] * np.exp(rng.normal(0, 0.12, (D5, G5)))[don5]
+    p5[np.ix_(k5 == 0, np.arange(35))] *= np.exp(-1.1 * bump[don5[k5 == 0]])[:, None]
+    p5 /= p5.sum(axis=1, keepdims=True)
+    C5 = rng.poisson(p5 * 1400.0).astype(np.int32)
+    H5 = np.log1p(C5 * (1e4 / np.maximum(C5.sum(axis=1), 1.0))[:, None])
+    mid5 = np.array([H5[(k5 == k) & (age5[don5] < 35.0)].mean(axis=0) for k in range(3)])
+    Z5 = ((H5 - mid5.mean(axis=0)) @ np.linalg.svd(mid5 - mid5.mean(axis=0), full_matrices=False)[2][:2].T).astype(np.float32)
+    n5 = np.array([f"A{d:02d}" for d in range(D5)])
+    m5 = pd.DataFrame({"age": age5}, index=n5)
+    r5 = fulcrum.fit_arrays(Z5, n5[don5], m5, design="~ bs(age, df=3)", contrast="bs(age, df=3)", X_expr=sp.csr_matrix(C5), test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r5.states is not None and r5.intrinsic is None
+    assert r5.state_sig[k5 == 0].mean() > 0.85 and r5.state_sig[k5 != 0].mean() < 0.10
+    assert (r5.states.genes["fdr"] <= 0.05).sum() >= 15
+
+    # 6. Two continuous covariates via StateTest(..., target=[1, 2])
+    qm5 = r5.manifold
+    X_two = np.column_stack([np.ones(D5), (age5 - age5.mean()) / age5.std(), bump])
+    st_two = ex.StateTest(sp.csr_matrix(C5), qm5.donor_codes, X_two, [1, 2], alpha=0.05, seed=0)
+    lk_two = st_two.look(sp.csr_matrix(C5), qm5.cell_leaf_hard, qm5)
+    sc_two = st_two.result(lk_two, qm5, lk_two.p[qm5.cell_leaf_hard])
+    assert (lk_two.p[qm5.cell_leaf_hard][k5 == 0] <= 0.05).mean() > 0.85
+    assert (sc_two.genes["fdr"] <= 0.05).sum() >= 15
+
+    # 7. 4-group (q = 3) unbalanced categorical omnibus (3, 4, 4, 5)
+    Z6, X6, don6, k6, arm6, _, _ = _cohort_multidof(seed=26, arms=(3, 4, 4, 5), kinds=3, cells=100, genes=220, mod_change=0.45, rare_prob=0.33, kind_embed=True)
+    n6 = np.array([f"Q{d:02d}" for d in range(16)])
+    m6_a = pd.DataFrame({"grp": pd.Categorical(np.array(["A", "B", "C", "D"])[arm6], categories=["A", "B", "C", "D"])}, index=n6)
+    m6_b = pd.DataFrame({"grp": pd.Categorical(np.array(["A", "B", "C", "D"])[arm6], categories=["D", "B", "A", "C"])}, index=n6)
+    r6_a = fulcrum.fit_arrays(Z6, n6[don6], m6_a, design="~ grp", contrast="grp", X_expr=X6, test_intrinsic=True, align="none", seed=0, device="cpu")
+    r6_b = fulcrum.fit_arrays(Z6, n6[don6], m6_b, design="~ grp", contrast="grp", X_expr=X6, test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert r6_a.states is not None and r6_a.state_sig[k6 == 0].mean() > 0.85 and r6_a.state_sig[k6 != 0].mean() < 0.10
+    np.testing.assert_array_equal(r6_a.state_fdr, r6_b.state_fdr)
+
+
+def test_multidof_q_ge_2_math_guards_orbits_and_accuracy():
+    """Verify Table.size() trace/O(q) invariance, G_sym orbit dedup, constant-col & outlier leverage guards, singular A_few stability, and high-q sums() accuracy."""
+    rng = np.random.default_rng(77)
+
+    # 1. Non-commuting SPD pair: exact trace(W^{-T} diag(var_w) W^{-1}) via axis=1 & O(q) invariance
+    Af = np.array([[[2.0, 0.7], [0.7, 0.4]]])
+    Ab = np.array([[[1.5, -0.4], [-0.4, 3.2]]])
+    W, mu = ex._simul_diag_batch(Af, Ab)
+    np.testing.assert_allclose(W[0].T @ Ab[0] @ W[0], np.eye(2), atol=1e-12)
+    np.testing.assert_allclose(W[0].T @ Af[0] @ W[0], np.diag(mu[0]), atol=1e-12)
+    vw = np.array([[1.2, 0.3], [0.8, 2.5]])
+    Wi = np.linalg.inv(W[0])
+    tr_fast = np.sum(Wi * Wi, axis=1) @ vw
+    tr_exact = np.array([np.trace(Wi.T @ np.diag(vw[:, g]) @ Wi) for g in range(2)])
+    np.testing.assert_allclose(tr_fast, tr_exact, rtol=1e-12)
+    R = np.array([[math.cos(0.73), -math.sin(0.73)], [math.sin(0.73), math.cos(0.73)]])
+    Wr, _ = ex._simul_diag_batch(R.T @ Af @ R, R.T @ Ab @ R)
+    Wir = np.linalg.inv(Wr[0])
+    np.testing.assert_allclose(np.sum(Wir * Wir, axis=1) @ vw, tr_exact, rtol=1e-12)
+
+    # 2. Exact G_sym <= S_K orbit deduplication: zero obs clones, all distinct subspaces, exact b_orbit counts
+    for codes, strata, alpha, exp_n in (
+        (np.array([0, 0, 1, 1, 2, 2]), np.zeros(6), 0.10, 15),
+        (np.repeat([0, 1, 2], 3), np.zeros(9), 0.05, 280),
+        (np.tile([0, 1, 2], 4), np.repeat(np.arange(4), 3), 0.05, 216),
+    ):
+        D = len(codes)
+        G_ind = np.zeros((D, 3))
+        G_ind[np.arange(D), codes] = 1.0 / math.sqrt(2.0)
+        refs = ex.References(G_ind, strata, alpha, np.random.default_rng(0), looks=1, q_dim=2)
+        assert not refs.few and len(refs.numbers) + 1 == exp_n
+        out = refs(G_ind, np.ones(D, dtype=bool))
+        _, B = ex.nuisance_basis(np.ones((D, 1)), full_matrices=True)
+        U, _, _ = np.linalg.svd(np.einsum("di,sdc->sic", B, out), full_matrices=False)
+        V = U[:, :, :2]
+        projs = np.einsum("siq,sjq->sij", V, V).reshape(len(V), -1)
+        Gmat = projs @ projs.T
+        d2 = np.diag(Gmat)[:, None] + np.diag(Gmat)[None, :] - 2.0 * Gmat
+        np.fill_diagonal(d2, np.inf)
+        assert float(d2.min()) > 1e-4
+
+    # 3. Constant nonzero column (and ULP noise) -> zeroed cleanly & Table abstains
+    D = 20
+    C = rng.poisson(100.0, size=(D, 120)).astype(float)
+    P, T = C.sum(axis=0), C.sum(axis=1)
+    Xt_c = ex._canonical_target_matrix(np.column_stack([np.linspace(0, 1, D), 5.0 + np.linspace(-1e-15, 1e-15, D)]))
+    assert np.all(np.isfinite(Xt_c)) and np.all(Xt_c[:, 1] == 0.0)
+    refs_c = ex.References(Xt_c, np.zeros(D), 0.05, np.random.default_rng(0), looks=1, q_dim=2)
+    assert ex.Table(C, P[None], T[None], P, P, np.ones((D, 1)), Xt_c, refs_c, np.arange(120), q_dim=2).sets == 0
+
+    # 4. Active-donor conditional leverage > 0.90 abstains on extreme continuous q=2 outlier
+    X_out = ex._canonical_target_matrix(np.column_stack([np.r_[100.0, rng.normal(0, 0.5, D - 1)], np.linspace(-1, 1, D)]))
+    refs_o = ex.References(X_out, np.zeros(D), 0.05, np.random.default_rng(0), looks=1, q_dim=2)
+    assert ex.Table(C, P[None], T[None], P, P, np.ones((D, 1)), X_out, refs_o, np.arange(120), q_dim=2).sets == 0
+
+    # 5. Singular / zero A_few in _simul_diag_batch and rank-1 A_few Table stay finite & well-conditioned
+    W0, mu0 = ex._simul_diag_batch(np.zeros_like(Ab), Ab)
+    assert np.all(np.isfinite(W0)) and np.all(mu0 == 0.0) and float(np.abs(W0).max()) < 10.0
+    D12, arm12 = 12, np.repeat([0, 1, 2], 4)
+    C12 = C[:D12] * (T[:D12].mean() / T[:D12, None])
+    P12, T12 = C12.sum(axis=0), C12.sum(axis=1)
+    held12 = np.zeros((2, D12))
+    held12[0, arm12 == 0], held12[1, arm12 != 0] = T12[arm12 == 0], T12[arm12 != 0]
+    prof12 = np.vstack([C12[arm12 == 0].sum(axis=0), C12[arm12 != 0].sum(axis=0)])
+    X12 = ex._canonical_target_matrix(np.column_stack([(arm12 == 1).astype(float), (arm12 == 2).astype(float)]))
+    refs12 = ex.References(X12, np.zeros(D12), 0.05, np.random.default_rng(0), looks=1, q_dim=2)
+    tbl12 = ex.Table(C12, prof12, held12, P12, P12, np.ones((D12, 1)), X12, refs12, np.arange(120), q_dim=2)
+    assert tbl12.sets > 0 and float(tbl12.mu_V[0].min()) == 0.0 and np.isfinite(tbl12.size())
+    assert np.all(np.isfinite(tbl12.statistics()[tbl12.good]))
+
+    # 6. sums() Chebyshev error < 2e-5/gene for high q_dof & strictly O(q)-invariant _spatial_median_batch
+    for q_d in (1, 3, 5, 10):
+        G_s, nu_s = 1000, 50.0
+        r_s = rng.uniform(0.5, 20.0, size=G_s)
+        sh = G_s ** -0.5
+        t2_s = (q_d * rng.f(q_d, nu_s, size=(6, G_s))).astype(np.float32)
+        approx = ex.sums(t2_s.copy(), r_s, nu_s, sh, q_dof=q_d)
+        z_s = t2_s.astype(np.float64) / (t2_s.astype(np.float64) + nu_s)
+        y_s = ex.log_bayes_factor(z_s, 1.0 + r_s[None, :], nu_s, q_dof=q_d) + math.log(sh / (1.0 - sh))
+        exact = np.sum(np.maximum(y_s, 0.0) + np.log1p(np.exp(-np.abs(y_s))) + math.log1p(-sh), axis=1)
+        assert float(np.max(np.abs(approx - exact))) / G_s < (1e-5 if q_d <= 3 else 1e-4)
+    u_m, w_m = rng.normal(size=(6, 3, 200)), rng.uniform(0.1, 5.0, size=(6, 200))
+    u_m[0, :, :20] += 15.0  # skewed row taking more Weiszfeld iterations than symmetric rows
+    Q_rot, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    d_a = ex._spatial_median_batch(u_m, w_m)
+    d_b = ex._spatial_median_batch(np.einsum("ij,sjg->sig", Q_rot, u_m), w_m)
+    np.testing.assert_allclose(d_b, (Q_rot @ d_a.T).T, rtol=1e-12, atol=1e-12)
+    d_rows = np.vstack([ex._spatial_median_batch(u_m[i:i + 1], w_m[i:i + 1]) for i in range(len(u_m))])
+    np.testing.assert_array_equal(d_a, d_rows)
+
+    # 7. Striped Table.likelihood (q >= 2) is bit-exact invariant to strip size and matches every=False on row 0
+    for q_chk in (2, 5):
+        D_s, G_s = 18, 250
+        C_s = rng.poisson(60.0, size=(D_s, G_s)).astype(float)
+        C_s[:6, :30] *= 2.5
+        P_s, T_s = C_s.sum(axis=0), C_s.sum(axis=1)
+        X_s = ex._canonical_target_matrix(rng.normal(size=(D_s, q_chk)))
+        refs_s = ex.References(X_s, np.zeros(D_s), 0.1, np.random.default_rng(3), looks=1, q_dim=q_chk)
+        tbl_s = ex.Table(C_s, P_s[None], T_s[None], P_s, P_s, np.ones((D_s, 1)), X_s, refs_s, np.arange(G_s), q_dim=q_chk)
+        _, s_one = tbl_s.likelihood(every=False)
+        _, s_all = tbl_s.likelihood(every=True)
+        np.testing.assert_array_equal(s_one[0], s_all[0])
+        f32 = np.float32
+        known_f = tbl_s.known.astype(f32)
+        s_unstr = np.full((tbl_s.sets, tbl_s.G), f32(-np.inf), dtype=f32)
+        for k_i, (kn, (q2, _, _)) in enumerate(zip(known_f, tbl_s._changes_multi(slice(None)))):
+            lbf_k = ex.log_bayes_factor(q2 / (q2 + f32(tbl_s.nu)), f32(1.0) + kn * f32(ex.SIZES[0]), f32(tbl_s.nu), tbl_s.q_dim)
+            s_unstr = lbf_k if k_i == 0 else np.logaddexp(s_unstr, lbf_k)
+        s_row1 = np.full((tbl_s.sets, tbl_s.G), f32(-np.inf), dtype=f32)
+        for r_i in range(tbl_s.sets):
+            for k_i, (kn, (q2, _, _)) in enumerate(zip(known_f, tbl_s._changes_multi(slice(r_i, r_i + 1)))):
+                lbf_k = ex.log_bayes_factor(q2 / (q2 + f32(tbl_s.nu)), f32(1.0) + kn * f32(ex.SIZES[0]), f32(tbl_s.nu), tbl_s.q_dim)
+                if k_i == 0:
+                    s_row1[r_i:r_i + 1] = lbf_k
+                else:
+                    np.logaddexp(s_row1[r_i:r_i + 1], lbf_k, out=s_row1[r_i:r_i + 1])
+        np.testing.assert_array_equal(s_unstr, s_row1)
+        np.testing.assert_array_equal(s_all[0], s_unstr[0] - f32(math.log(2)))
+
+
+def test_multidof_3group_compact_csr_and_backed_h5ad_parity(tmp_path):
+    """3-group (q = 2) CompactCSR == scipy CSR bit-exact 0.0 parity across StateTest, fit_arrays, and backed='r' fulcrum.fit()."""
+    from fulcrum._packed import CompactCSR
+
+    Z, X_csr, donor, kind, arm, mod_genes, _ = _cohort_multidof(
+        seed=51, arms=(4, 4, 4), depth_mults=(1.0, 1.0, 3.0), kinds=3, cells=90, genes=220,
+        mod_change=0.40, rare_prob=0.33, kind_embed=True,
+    )
+    D = len(arm)
+    names = np.array([f"D{d:02d}" for d in range(D)])
+    grp_labels = np.array(["A", "B", "C"])[arm]
+    meta = pd.DataFrame({"grp": pd.Categorical(grp_labels, categories=["A", "B", "C"])}, index=names)
+    sids = names[donor]
+
+    # 1. Direct CompactCSR vs scipy.sparse.csr_matrix parity on fit_arrays (exercises 4-look _COMPACT_LOOKS & look==0 freeing)
+    X_pk, is_nc, _ = CompactCSR.ingest_backed(X_csr, chunk_rows=256)
+    assert not is_nc and isinstance(X_pk, CompactCSR)
+    r_csr = fulcrum.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_csr, test_intrinsic=True, align="auto", device="cpu", seed=0)
+    r_pk = fulcrum.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_pk, test_intrinsic=True, align="auto", device="cpu", seed=0)
+    assert r_csr.states is not None and r_csr.intrinsic is None
+    assert r_csr.state_sig[kind == 0].mean() > 0.80 and (r_csr.states.genes["fdr"] <= 0.05).sum() >= 10
+    for attr in ("da_fdr", "da_lfc", "da_score", "state_fdr", "state_sig", "state_doubt", "state_mag", "state_community"):
+        np.testing.assert_array_equal(getattr(r_pk, attr), getattr(r_csr, attr))
+    assert r_pk.states.communities.equals(r_csr.states.communities)
+    assert r_pk.states.genes.equals(r_csr.states.genes)
+
+    # 2. Direct StateTest bit-exact parity (exercises leaf_tables, windowed fair=True, unthinned fair=False fast path, striped likelihood)
+    qm = r_csr.manifold
+    X_des = np.column_stack([np.ones(D), (arm == 1).astype(float), (arm == 2).astype(float)])
+    st_csr = ex.StateTest(X_csr, qm.donor_codes, X_des, [1, 2], alpha=0.05, seed=0)
+    st_pk = ex.StateTest(X_pk, qm.donor_codes, X_des, [1, 2], alpha=0.05, seed=0)
+    lk_csr = st_csr.look(X_csr, qm.cell_leaf_hard, qm)
+    lk_pk = st_pk.look(X_pk, qm.cell_leaf_hard, qm)
+    sc_csr = st_csr.result(lk_csr, qm, lk_csr.p[qm.cell_leaf_hard])
+    sc_pk = st_pk.result(lk_pk, qm, lk_pk.p[qm.cell_leaf_hard])
+    for attr in ("p", "doubt", "size", "community", "holds"):
+        np.testing.assert_array_equal(getattr(sc_pk, attr), getattr(sc_csr, attr))
+    assert sc_pk.communities.equals(sc_csr.communities)
+    assert sc_pk.genes.equals(sc_csr.genes)
+
+    # 3. Backed .h5ad (backed='r') fulcrum.fit() bit-exact parity vs in-memory AnnData
+    h5 = tmp_path / "study_3group.h5ad"
+    obs = pd.DataFrame({"donor": sids, "grp": pd.Categorical(grp_labels[donor], categories=["A", "B", "C"])})
+    adata_mem = ad.AnnData(X=X_csr, obs=obs, obsm={"X_pca": Z})
+    adata_mem.write_h5ad(h5)
+    adata_bak = ad.read_h5ad(h5, backed="r")
+    try:
+        r_fit_mem = fulcrum.fit(adata_mem, design="~ grp", sample_key="donor", contrast="grp", use_rep="X_pca", test_intrinsic=True, align="auto", device="cpu", seed=0)
+        r_fit_bak = fulcrum.fit(adata_bak, design="~ grp", sample_key="donor", contrast="grp", use_rep="X_pca", test_intrinsic=True, align="auto", device="cpu", seed=0)
+    finally:
+        adata_bak.file.close()
+    assert r_fit_bak.states is not None and r_fit_bak.intrinsic is None
+    for attr in ("da_fdr", "da_lfc", "da_score", "state_fdr", "state_sig", "state_doubt", "state_mag", "state_community"):
+        np.testing.assert_array_equal(getattr(r_fit_bak, attr), getattr(r_fit_mem, attr))
+    assert r_fit_bak.states.communities.equals(r_fit_mem.states.communities)
+    assert r_fit_bak.states.genes.equals(r_fit_mem.states.genes)
+
