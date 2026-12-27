@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use Fulcrum in your research, please cite it as below."
 title: "Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference"
-version: "0.16.0"
+version: "0.17.0"
 date-released: "2026-12-26"
 license: MIT
 authors:

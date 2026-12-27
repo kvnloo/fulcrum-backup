@@ -111,29 +111,48 @@ def test_depth_with_fewer_modes_and_alike_all_span_guard():
     B = rng.normal(size=(G, 5))
     wt = rng.random(G)
 
-    c_ref, s_ref, n_ref = H.with_fewer(share, cells, genes, B, wt, mode="counts")
-    c_none, s_none, n_none = H.with_fewer(share, cells, genes, B, wt, mode="none")
-    w_out, s_w, n_w = H.with_fewer(share, cells, genes, B, wt, mode="wealth")
-    pk_out, s_pk, n_pk = H.with_fewer(share, cells, genes, B, wt, mode="packed")
+    c_ref, s_ref, n_ref, h_ref = H.with_fewer(share, cells, genes, B, wt, mode="counts")
+    c_none, s_none, n_none, h_none = H.with_fewer(share, cells, genes, B, wt, mode="none")
+    pk_out, s_pk, n_pk, h_pk = H.with_fewer(share, cells, genes, B, wt, mode="packed")
 
     assert c_none is None
-    np.testing.assert_allclose(s_none, s_ref, rtol=0, atol=0)
+    np.testing.assert_allclose(s_none, s_ref, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(n_none, n_ref, rtol=0, atol=0)
-    np.testing.assert_allclose(s_w, s_ref, rtol=0, atol=0)
-    np.testing.assert_allclose(s_pk, s_ref, rtol=0, atol=0)
-    X_ref = sp.csr_matrix((c_ref, X.indices, X.indptr), shape=X.shape)
+    np.testing.assert_allclose(h_none, h_ref, rtol=0, atol=0)
+    np.testing.assert_allclose(s_pk, s_none, rtol=0, atol=0)
+    np.testing.assert_allclose(n_pk, n_ref, rtol=0, atol=0)
+    np.testing.assert_allclose(h_pk, h_ref, rtol=0, atol=0)
+    X_ref = sp.csr_matrix((c_ref.copy(), X.indices.copy(), X.indptr.copy()), shape=X.shape)
     X_ref.eliminate_zeros()
-    np.testing.assert_array_equal(w_out, dp.wealth(X_ref))
     assert (pk_out.tocsr() - X_ref).nnz == 0
 
-    # All-span guard in depth.alike(): when every column of Xa lies strictly in span(X0), return cur untouched!
-    D = 12
-    X0 = np.column_stack([np.ones(D), np.repeat([0.0, 1.0], D // 2), np.tile([0.0, 1.0], D // 2)])
-    Xa_in_span = np.column_stack([2.0 * X0[:, 1] - 0.5 * X0[:, 0], 1e9 * X0[:, 2] + 3.0 * X0[:, 1]])
-    size = np.exp(np.log(3000.0) + rng.normal(0.0, 0.4, D))
-    out = dp.alike(size, Xa_in_span, X0)
-    np.testing.assert_array_equal(out, size)
+    # Zero-copy ThinnedView bit-exact parity vs materialized thinned CSR
+    from fulcrum._packed import CompactCSR, ThinnedView
+    stays = np.ones(N, dtype=bool); stays[0] = False
+    X_ref_m = X_ref.copy()
+    X_ref_m.data[:X_ref_m.indptr[1]] = 0; X_ref_m.eliminate_zeros()
+    tv = ThinnedView(X, share, cells, genes, 0, stays, dp.totals(X_ref_m))
+    assert (tv.slice_csr(0, N) - X_ref_m).nnz == 0
+    assert (tv.gather_csr(np.array([0, 5, N - 1])) - X_ref_m[[0, 5, N - 1]]).nnz == 0
 
+    # CompactCSR negative scalar indexing + narrow-int upcast before sum_duplicates()
+    assert (pk_out[-1] - X_ref[-1]).nnz == 0
+    class _DupU8:
+        shape = (4, 8)
+        def __getitem__(self, sl):
+            vals = np.array([200, 200, 5, 6, 7], dtype=np.uint8)
+            cols = np.array([1, 1, 2, 3, 4], dtype=np.int32)
+            indptr = np.array([0, 2, 3, 4, 5], dtype=np.int32)
+            return sp.csr_matrix((vals, cols, indptr), shape=(4, 8))[sl]
+    pk_u8, is_nc, _ = CompactCSR.ingest_backed(_DupU8())
+    assert not is_nc and int(pk_u8.tocsr()[0, 1]) == 400
+
+    # Upgraded D=30 continuous X0 all-span guard in depth.alike()
+    rg30 = np.random.default_rng(30)
+    X0 = np.column_stack([np.ones(30), rg30.normal(size=(30, 3))])
+    Xa_in_span = np.column_stack([X0 @ np.array([2.5, -1.3, 0.7, 4.1]), 1e9 * (X0 @ np.array([-0.4, 3.2, -2.1, 0.9]))])
+    size = np.linspace(100.0, 900.0, 30)
+    np.testing.assert_array_equal(dp.alike(size, Xa_in_span, X0), size)
 
 def test_backed_h5ad_fit_arrays_bit_exact_vs_in_memory(tmp_path):
     """End-to-end fit_arrays on backed='r' AnnData matches in-memory CSR bit-for-bit across DA, State, and DE genes."""

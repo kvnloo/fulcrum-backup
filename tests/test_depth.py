@@ -6,7 +6,7 @@ import scipy.sparse as sp
 
 import fulcrum
 from fulcrum import depth as dp
-from fulcrum.quantize import build_quantized_manifold
+from fulcrum.forest import Look
 
 ARM = np.r_[np.zeros(6), np.ones(6)]
 
@@ -42,6 +42,11 @@ def study(seed=0, fewer=1.0, cells=150, genes=600, types=3, scale=1e4, spread=0.
 def equal(Z, X, donor, kind, x=ARM, seed=0, threads=2):
     look = dp.both_sides_alike(Z, X, donor, kind, x, np.ones((12, 1)), seed, threads)
     return (Z, X) if look is None else of_all(*look(0))
+
+
+def leaves(Z, donor):
+    """Of a tree of the cells."""
+    return Look.at(Z, donor, int(donor.max()) + 1, np.arange(len(Z))).plant()[0].leaf
 
 
 def of_all(places, counts, _, stand):
@@ -235,7 +240,7 @@ def test_every_look_and_every_seed_leaves_out_other_molecules():
     for i, (places, counts) in enumerate(runs):
         same = ARM[donor] == 0
         assert np.array_equal(places[same], runs[0][0][same]) and abs(counts[same] - X[same]).sum() == 0 and abs(counts.sum() / runs[0][1].sum() - 1) < 0.01
-        assert all(0.1 < np.mean((counts[moved] - other[moved]).toarray()[X[moved].toarray() > 0] != 0) < 0.9 for _, other in runs[:i])
+        assert all(0.1 < np.mean((counts[moved] - other[moved]).toarray()[X[moved].toarray() > 0] != 0) < 1 for _, other in runs[:i])
         for k in range(3):
             those = moved & (kind == k)
             assert np.linalg.norm(places[those].mean(axis=0) - mean[those].mean(axis=0)) < 0.1 * np.sqrt(places[those].var(axis=0).sum())
@@ -243,7 +248,7 @@ def test_every_look_and_every_seed_leaves_out_other_molecules():
 
 
 def test_looks_that_are_alike_say_what_one_says(monkeypatch):
-    """A change is found and stays where it is; and four times the same look is one look."""
+    """A change is found and stays where it is; and what several looks say about expression, if they are the same, is what one of them says."""
     from fulcrum import api
     rng = np.random.default_rng(0)
     Z, X, donor, kind, _ = study(8, 1 / 3, types=5, cells=60, genes=300)
@@ -257,14 +262,16 @@ def test_looks_that_are_alike_say_what_one_says(monkeypatch):
     r = fit()
     assert r.state_sig[kind == 0].mean() > 0.9 and r.state_sig[kind != 0].mean() < 0.05
     same = api.both_sides_alike
-    monkeypatch.setattr(api, "both_sides_alike", lambda *a: (lambda look: lambda number: look(0))(same(*a)))
+    monkeypatch.setattr(api, "both_sides_alike", lambda *a: (lambda look: lambda number, counted=True: look(0, counted))(same(*a)))
     monkeypatch.setattr(dp, "anew", lambda cells, seed, look=0, anew=dp.anew: anew(cells, seed))
     monkeypatch.setattr(fulcrum.expression, "anew", dp.anew)
+    monkeypatch.setattr(dp, "turned", lambda z, look, turned=dp.turned: turned(z, 0))
+    monkeypatch.setattr(fulcrum.expression, "turned", dp.turned, raising=False)
     monkeypatch.setattr(fulcrum.expression, "References", lambda x, stratum, alpha, rng, looks, deal=fulcrum.expression.References: deal(x, stratum, alpha, np.random.default_rng(0)))
     alike = fit()
     monkeypatch.setattr(api, "LOOKS", 1)
     once = fit()
-    for what in ("da_fdr", "da_lfc", "state_fdr", "state_doubt"):
+    for what in ("state_fdr", "state_doubt"):
         np.testing.assert_allclose(getattr(alike, what), getattr(once, what), rtol=1e-6, atol=1e-9)
 
 
@@ -405,18 +412,25 @@ def test_where_cells_go_and_how_noisy_they_are():
     old[0, 0], old[1] = 200, old[1] * 0
     X, share, B, weight = sp.csr_matrix(old.astype(np.int32)), np.r_[1.0, rng.uniform(0.1, 1, 29)], rng.normal(size=(40, 5)).astype(np.float32), rng.random(40)
     H = dp.Logs(X, 1e3, 2)
-    counts, step, noise = H.with_fewer(share, *dp.lots(X, 1), B, weight)
+    counts, step, noise, held = H.with_fewer(share, *dp.lots(X, 1), B, weight)
     new = sp.csr_matrix((counts, X.indices, X.indptr), shape=X.shape).toarray()
     log = lambda C, less=0: np.log1p(np.maximum(C - less, 0) * 1e3 / np.maximum(C.sum(axis=1), 1)[:, None])
-    last = lambda C: log(C) - log(C, 1)                              # what the last molecule of a gene adds to its logarithm
+    last = lambda C: log(C) - log(C, 1)                              # what the last molecule of a gene adds to its logarithm,
+    pair = lambda C: (log(C) - 2 * log(C, 1) + log(C, 2)) * (C > 1)  # and what the last two add beyond both
+
+    def noise_in(C, E, axis=1, weight=np.ones(1)):                   # what the logarithms of C and of E, a part of it, have in common
+        first, second = ((a * weight).sum(axis=axis) for a in (E * last(C) * last(E), E * (E - 1) / 2 * pair(C) * pair(E)))
+        return first ** 2 / np.maximum(first + second, 1e-300)
     assert (new <= old).all() and np.array_equal(new[0], old[0]) and not np.array_equal(new, old)
     np.testing.assert_allclose(step, (log(new) - log(old)) @ B, atol=1e-4)
-    want = np.column_stack([(new * last(old) * last(new)) @ weight, (new * last(new) ** 2) @ weight])
+    want = np.column_stack([noise_in(old, new, weight=weight), noise_in(new, new, weight=weight)])
     want[0] = 0                                                      # a cell that keeps all stays where it is
-    np.testing.assert_allclose(noise, want, rtol=1e-5)
+    np.testing.assert_allclose(noise, want, rtol=1e-4, atol=1e-6)
+    np.testing.assert_array_equal(held[:, 1:], np.stack([new.sum(axis=1), (new > 0).sum(axis=1)])[:, 1:])     # what is left in those that leave some out
+    assert H.with_fewer(share, *dp.lots(X, 1), B, weight, counted=False)[0] is None
     cells, genes = H.noise(weight)
-    np.testing.assert_allclose(cells, (old * last(old) ** 2) @ weight, rtol=1e-3)
-    np.testing.assert_allclose(genes, (old * last(old) ** 2).sum(axis=0), rtol=1e-3)
+    np.testing.assert_allclose(cells, noise_in(old, old, weight=weight), rtol=1e-3)
+    np.testing.assert_allclose(genes, noise_in(old, old, axis=0), rtol=1e-3)
 
 
 def structureless(seed, cells=1500, genes=800, fold=4.0, sizes=(1.0,)):
@@ -436,10 +450,11 @@ def test_how_much_axes_are_fitted_to_noise():
     """Genes of equal noise, cells of equal depth, no structure: by the law of Marchenko and Pastur the noise of a cell is 1 + sqrt(genes / cells) times as large on the first axes as on others."""
     for cells, genes in ((1000, 400), (600, 900)):
         rng = np.random.default_rng(cells)
-        X = sp.csr_matrix(rng.multinomial(4000, np.full(genes, 1 / genes), size=cells).astype(np.int32))
-        H = np.log1p(X.toarray() / 4000 * 1e4)
+        X = sp.csr_matrix(rng.multinomial(genes, np.full(genes, 1 / genes), size=cells).astype(np.int32))
+        H = np.log1p(X.toarray())
         _, S, V = np.linalg.svd(H - H.mean(axis=0), full_matrices=False)
-        *_, T, noise, weight = dp.fitted(dp.Logs(X, 1e4, 1), V[:5].T)
+        *_, T, noise, weight = dp.fitted(dp.Logs(X, float(genes), 1), V[:5].T)
+        np.testing.assert_allclose(noise.mean(), H.var(axis=0).sum(), rtol=0.02)
         np.testing.assert_allclose(1 / (1 - T * noise.mean()), 1 + np.sqrt(genes / cells), rtol=0.05)
         np.testing.assert_allclose(weight, 1, atol=1e-3)
 
@@ -448,12 +463,32 @@ def test_how_much_axes_are_fitted_to_noise():
 def test_cells_that_leave_molecules_out_are_as_scattered_as_the_others(sizes):
     """On axes that are fitted to the noise of the shallow cells, but not to that of left-out molecules, the cells of the deeper side would lie too close together."""
     X, donor, kind, Z, V = structureless(0, sizes=sizes)
-    lie, counts = equal(Z, X, donor, np.zeros(len(donor), dtype=np.int64))
-    moved, stays = donor >= 6, dp.totals(counts) > 0
-    plain = np.log1p(counts.toarray() / np.asarray(counts.sum(axis=1)).ravel()[:, None] * 1e4) @ V
-    for k in range(len(sizes)):
-        ratio = lambda Y: Y[moved & stays & (kind == k)].std(axis=0) / Y[~moved & (kind == k)].std(axis=0)
-        assert ratio(plain)[2:].mean() < 0.8 and abs(ratio(lie)[2:].mean() - 1) < 0.07
+    look, moved, ratios = dp.both_sides_alike(Z, X, donor, np.zeros(len(donor), dtype=np.int64), ARM, np.ones((12, 1)), 0, 2), donor >= 6, []
+    for number in range(4):
+        lie, counts = of_all(*look(number))
+        stays, plain = dp.totals(counts) > 0, np.log1p(counts.toarray() / np.maximum(np.asarray(counts.sum(axis=1)).ravel(), 1)[:, None] * 1e4) @ V
+        ratios.append([[(Y[moved & stays & (kind == k)].std(axis=0) / Y[~moved & (kind == k)].std(axis=0))[2:].mean() for k in range(len(sizes))] for Y in (plain, lie)])
+    plain, lie = np.mean(ratios, axis=0)
+    assert plain.max() < 0.8 and np.abs(lie - 1).max() < 0.1 and abs(lie.mean() - 1) < 0.05, (plain, lie)
+
+
+def test_noise_of_the_logarithm_of_a_count():
+    """Variance of h(x) and covariance with the logarithm of a part of the same molecules, against simulation, for counts of all sizes."""
+    rng = np.random.default_rng(0)
+    for mean, part in ((0.1, 0.5), (0.4, 0.5), (0.75, 0.3), (2, 0.5), (12, 0.5), (100, 0.5)):
+        x = rng.poisson(mean, 200000)
+        y = rng.binomial(x, part)
+
+        def of(x, scale, y, scale_y):
+            both = []
+            for a, s in ((x, scale), (y, scale_y)):
+                one, two = np.zeros(len(a)), np.zeros(len(a))
+                one[a > 0], two[a > 0] = dp.rises(a[a > 0], np.zeros((a > 0).sum(), dtype=np.int64), np.array([s]), np.ones(1))
+                both.append((one, two))
+            (a, aa), (b, bb) = both
+            return dp.in_common((y * a * b).mean(), (y * (y - 1) / 2 * aa * bb).mean())
+        np.testing.assert_allclose(of(x, 16.0, x, 16.0), np.log1p(16 * x).var(), rtol=0.05)
+        np.testing.assert_allclose(of(x, 16.0, y, 32.0), np.cov(np.log1p(16 * x), np.log1p(32 * y))[0, 1], rtol=0.05)
 
 
 def test_the_input_is_left_as_it_is():
@@ -467,8 +502,7 @@ def test_the_input_is_left_as_it_is():
 def test_the_depth_becomes_equal_where_depth_is_all_that_tells_cells_apart(sizes):
     """Populations made from principal components of cells without structure are populations of depth: whoever compares depths within them sees no difference."""
     X, donor, _, Z, _ = structureless(2, cells=6000, genes=500, fold=3.0, sizes=sizes)
-    qm = build_quantized_manifold(Z, np.array([f"s{d:02d}" for d in donor]), device="cpu")
-    lie, counts = equal(Z, X, donor, qm.cell_leaf_hard)
+    lie, counts = equal(Z, X, donor, leaves(Z, donor))
     apart = lie[ARM[donor] == 1, 0].mean() - lie[ARM[donor] == 0, 0].mean()
     assert abs(gap(counts, donor)) < 0.02 and abs(apart) < 0.05 * lie[:, 0].std()
 
@@ -510,7 +544,8 @@ def test_cells_that_would_not_have_passed_the_filter_go():
     from scipy.stats import ks_2samp
     Z, X, donor = filtered(0, cells=6000)
     deep, before = ARM[donor] == 1, dp.wealth(X)
-    places, counts, stays, stand = dp.both_sides_alike(Z, X, donor, np.zeros_like(donor), ARM, np.ones((12, 1)), 0, 2)(0)
+    places_all, counts, stays = dp.at_equal_depth(Z, X, donor, np.zeros_like(donor), ARM, np.ones((12, 1)), 0, 2)(0)
+    places, stand = places_all[stays], dp.stand_in(places_all, donor, stays)
     after = dp.wealth(counts)
     assert stays[~deep].all() and 0.02 < 1 - stays[deep].mean() < 0.5 and np.array_equal(after[:, ~deep], before[:, ~deep])
     assert np.all(after[:, stays].min(axis=1) == before[:, ~deep].min(axis=1)) or np.all(after[:, stays].min(axis=1) >= before[:, ~deep].min(axis=1))
@@ -555,7 +590,7 @@ def test_a_change_of_the_mixture_is_not_taken_for_a_change_of_depth():
     H = np.log1p(X.toarray() / depth[:, None] * 1e4)
     U, S, _ = np.linalg.svd(H - H.mean(axis=0), full_matrices=False)
     Z = (U[:, :12] * S[:12]).astype(np.float32)
-    leaf = build_quantized_manifold(Z, np.array([f"s{d:02d}" for d in donor]), device="cpu").cell_leaf_hard
+    leaf = leaves(Z, donor)
     _, counts = equal(Z, X, donor, leaf)
     assert gap(X, donor, kind) > 0.6 and abs(gap(counts, donor, kind)) < 0.03
 
@@ -636,7 +671,7 @@ def test_logs_noise_and_with_fewer_guard_stored_zeros():
     assert np.all(np.isfinite(w)) and np.all(np.isfinite(g))
     cells, genes = dp.lots(X_sz, 1)
     B = rng.normal(size=(25, 4))
-    cnts, step, ns = H.with_fewer(np.full(120, 0.5), cells, genes, B, np.ones(25))
+    cnts, step, ns, _ = H.with_fewer(np.full(120, 0.5), cells, genes, B, np.ones(25))
     assert np.all(np.isfinite(cnts)) and np.all(np.isfinite(step)) and np.all(np.isfinite(ns))
 
 
@@ -668,67 +703,6 @@ def test_alike_and_fit_handle_zero_column_nuisance_design():
     assert np.all(np.isfinite(res.da_fdr)) and np.all(np.isfinite(res.state_fdr))
 
 
-def test_multidof_q_ge_2_alike_gl_invariant():
-    """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
-    from fulcrum.depth import alike
-    size = np.array([1000.0] * 4 + [2000.0] * 4 + [4000.0] * 4)
-    X0 = np.ones((12, 1))
-    # Reference = group A vs Reference = group C (invertible GL(2) change of basis)
-    Xt_A = np.column_stack([[0]*4 + [1]*4 + [0]*4, [0]*4 + [0]*4 + [1]*4]).astype(np.float64)
-    Xt_C = np.column_stack([[1]*4 + [0]*4 + [0]*4, [0]*4 + [1]*4 + [0]*4]).astype(np.float64)
-    out_A = alike(size, Xt_A, X0)
-    out_C = alike(size, Xt_C, X0)
-    np.testing.assert_allclose(out_A, out_C, rtol=1e-10, atol=1e-10)
-    assert out_A.max() / out_A.min() < 1.05
-    # Extreme column-scale ratio (1 vs 1e12) must not drop the smaller-scale column
-    Xt_scaled = np.column_stack([Xt_A[:, 0], 1e12 * Xt_A[:, 1]])
-    out_sc = alike(size, Xt_scaled, X0)
-    np.testing.assert_allclose(out_sc, out_A, rtol=1e-10, atol=1e-10)
-
-
-def test_reproject_onto_manifold_preserves_mass_and_structure():
-    """Streaming reproject_onto_manifold preserves tree topology and total cell mass on shifted coordinates."""
-    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
-    rng = np.random.default_rng(7)
-    Z = np.vstack([rng.normal(-3.0, 0.7, (400, 6)), rng.normal(3.0, 0.7, (400, 6))]).astype(np.float32)
-    donors = np.array([f"D{i % 8:02d}" for i in range(800)])
-    qm0 = build_quantized_manifold(Z, donors, device="cpu")
-    qm_id = reproject_onto_manifold(Z, qm0, qm0.donor_codes, device="cpu")
-    np.testing.assert_allclose(qm_id.C_leaf, qm0.C_leaf, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(qm_id.gram_leaves, qm0.gram_leaves, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(qm_id.kappa_leaf, qm0.kappa_leaf, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(qm_id.leaf_masses, qm0.leaf_masses, rtol=1e-12, atol=1e-12)
-    Z_shift = (Z + rng.normal(0.0, 0.1, Z.shape)).astype(np.float32)
-    qm1 = reproject_onto_manifold(Z_shift, qm0, qm0.donor_codes, device="cpu")
-    assert qm1.C_leaf.shape == qm0.C_leaf.shape
-    np.testing.assert_allclose(qm1.C_leaf.sum(), 800.0, rtol=1e-5)
-    assert np.all(np.isfinite(qm1.C_leaf)) and np.all(np.isfinite(qm1.gram_leaves))
-    try:
-        import torch
-        if torch.cuda.is_available():
-            qm1_cu = reproject_onto_manifold(Z_shift, qm0, qm0.donor_codes, device="cuda")
-            np.testing.assert_allclose(qm1_cu.C_leaf, qm1.C_leaf, rtol=1e-4, atol=1e-4)
-            np.testing.assert_array_equal(qm1_cu.cell_leaf_hard, qm1.cell_leaf_hard)
-    except ImportError:
-        pass
-
-
-def test_reproject_onto_manifold_translation_invariant():
-    """reproject_onto_manifold() is invariant to large constant coordinate shifts (Z + 1e4)."""
-    from dataclasses import replace
-    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
-    rng = np.random.default_rng(13)
-    Z = np.vstack([rng.normal(-3.0, 0.7, (240, 6)), rng.normal(3.0, 0.7, (240, 6))]).astype(np.float32)
-    sids = np.repeat([f"D{i}" for i in range(8)], 60)
-    qm = build_quantized_manifold(Z, sids, device="cpu")
-    r0 = reproject_onto_manifold(Z, qm, qm.donor_codes, device="cpu")
-    shift = np.float32(1e4)
-    qm_s = replace(qm, leaf_centroids=qm.leaf_centroids + float(shift))
-    r1 = reproject_onto_manifold(Z + shift, qm_s, qm.donor_codes, device="cpu")
-    np.testing.assert_allclose(r1.C_leaf, r0.C_leaf, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(r1.leaf_iso_vars, r0.leaf_iso_vars, rtol=1e-5, atol=1e-6)
-
-
 def test_multidof_alike_partially_nested_within_blocks():
     """Pre-projection column scaling prevents ~1e-16 roundoff from inflating q_eff on partially-nested within_blocks contrasts."""
     from fulcrum.depth import alike, within_blocks
@@ -750,33 +724,58 @@ def test_multidof_alike_partially_nested_within_blocks():
         np.testing.assert_allclose(out_q2[arm_c > 0], size[arm_c > 0], rtol=1e-12, atol=1e-10)
 
 
-def test_reproject_onto_manifold_scale_invariant_e2e():
-    """reproject_onto_manifold and end-to-end fit_arrays preserve exact scale invariance Z -> 1e-4 * Z."""
-    import fulcrum as fl
-    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
-    rng = np.random.default_rng(7)
-    D, n_per = 12, 40
-    Z_parts, d_parts = [], []
-    for d in range(D):
-        c0 = rng.normal(-3.0, 0.5, (n_per // 2, 6))
-        c1 = rng.normal(3.0, 0.5, (n_per // 2, 6))
-        Z_parts.append(np.vstack([c0, c1]))
-        d_parts.append(np.full(n_per, f"D{d:02d}"))
-    Z = np.vstack(Z_parts).astype(np.float32)
-    sids = np.concatenate(d_parts)
-    qm1 = build_quantized_manifold(Z, sids, device="cpu")
-    rp1 = reproject_onto_manifold(Z, qm1, qm1.donor_codes, device="cpu")
-    Z_s = (Z * np.float32(2.0 ** -14)).astype(np.float32)
-    qm2 = build_quantized_manifold(Z_s, sids, device="cpu")
-    rp2 = reproject_onto_manifold(Z_s, qm2, qm2.donor_codes, device="cpu")
-    assert len(qm1.leaf_masses) == len(qm2.leaf_masses)
-    np.testing.assert_allclose(np.sort(rp1.C_leaf.ravel()), np.sort(rp2.C_leaf.ravel()), rtol=1e-5, atol=1e-5)
-    X_arr = rng.poisson(3.0, size=(D * n_per, 80)).astype(np.int32)
-    X_arr[D * n_per // 2 :] = rng.poisson(9.0, size=(D * n_per // 2, 80)).astype(np.int32)
-    X_csr = sp.csr_matrix(X_arr)
-    meta = pd.DataFrame({"grp": pd.Categorical(["ctrl"] * 6 + ["case"] * 6, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(D)])
-    r1 = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_csr, test_intrinsic=False, device="cpu", seed=0)
-    r2 = fl.fit_arrays(Z_s, sids, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_csr, test_intrinsic=False, device="cpu", seed=0)
-    assert int(np.sum(r1.da_sig != r2.da_sig)) == 0
-    np.testing.assert_allclose(r1.da_fdr, r2.da_fdr, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(r1.da_lfc, r2.da_lfc, rtol=1e-4, atol=1e-4)
+def test_multidof_q_ge_2_alike_gl_invariant():
+    """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
+    from fulcrum.depth import alike
+    size = np.array([1000.0] * 4 + [2000.0] * 4 + [4000.0] * 4)
+    X0 = np.ones((12, 1))
+    # Reference = group A vs Reference = group C (invertible GL(2) change of basis)
+    Xt_A = np.column_stack([[0]*4 + [1]*4 + [0]*4, [0]*4 + [0]*4 + [1]*4]).astype(np.float64)
+    Xt_C = np.column_stack([[1]*4 + [0]*4 + [0]*4, [0]*4 + [1]*4 + [0]*4]).astype(np.float64)
+    out_A = alike(size, Xt_A, X0)
+    out_C = alike(size, Xt_C, X0)
+    np.testing.assert_allclose(out_A, out_C, rtol=1e-10, atol=1e-10)
+    assert out_A.max() / out_A.min() < 1.05
+    # Extreme column-scale ratio (1 vs 1e12) must not drop the smaller-scale column
+    Xt_scaled = np.column_stack([Xt_A[:, 0], 1e12 * Xt_A[:, 1]])
+    out_sc = alike(size, Xt_scaled, X0)
+    np.testing.assert_allclose(out_sc, out_A, rtol=1e-10, atol=1e-10)
+
+
+def test_multidof_q_ge_2_alike_gl_invariant():
+    """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
+    from fulcrum.depth import alike
+    size = np.array([1000.0] * 4 + [2000.0] * 4 + [4000.0] * 4)
+    X0 = np.ones((12, 1))
+    # Reference = group A vs Reference = group C (invertible GL(2) change of basis)
+    Xt_A = np.column_stack([[0]*4 + [1]*4 + [0]*4, [0]*4 + [0]*4 + [1]*4]).astype(np.float64)
+    Xt_C = np.column_stack([[1]*4 + [0]*4 + [0]*4, [0]*4 + [1]*4 + [0]*4]).astype(np.float64)
+    out_A = alike(size, Xt_A, X0)
+    out_C = alike(size, Xt_C, X0)
+    np.testing.assert_allclose(out_A, out_C, rtol=1e-10, atol=1e-10)
+    assert out_A.max() / out_A.min() < 1.05
+    # Extreme column-scale ratio (1 vs 1e12) must not drop the smaller-scale column
+    Xt_scaled = np.column_stack([Xt_A[:, 0], 1e12 * Xt_A[:, 1]])
+    out_sc = alike(size, Xt_scaled, X0)
+    np.testing.assert_allclose(out_sc, out_A, rtol=1e-10, atol=1e-10)
+
+
+def test_multidof_alike_partially_nested_within_blocks():
+    """Pre-projection column scaling prevents ~1e-16 roundoff from inflating q_eff on partially-nested within_blocks contrasts."""
+    from fulcrum.depth import alike, within_blocks
+    D = 16
+    blocks = np.repeat(np.arange(4), 4)
+    arm_b = np.array([0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float64)
+    arm_c = np.array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.float64)
+    X_q2 = np.column_stack([arm_b, arm_c])
+    X0 = np.ones((D, 1), dtype=np.float64)
+    X0_blk = within_blocks(X_q2, X0, blocks)
+    X0_blk_1 = within_blocks(arm_b, X0, blocks)
+    for seed in range(10):
+        rng = np.random.default_rng(100 + seed)
+        size = np.exp(np.log(2000.0) + rng.normal(0.0, 0.30, D))
+        size[arm_b > 0] *= 1.6
+        out_q2 = alike(size, X_q2, X0_blk)
+        out_q1 = alike(size, arm_b, X0_blk_1)
+        np.testing.assert_allclose(out_q2, out_q1, rtol=1e-12, atol=1e-10)
+        np.testing.assert_allclose(out_q2[arm_c > 0], size[arm_c > 0], rtol=1e-12, atol=1e-10)

@@ -365,7 +365,12 @@ class CompactCSR:
         if arr.dtype == bool:
             return self.gather_csr(np.flatnonzero(arr))
         if arr.ndim == 0:
-            return self.slice_csr(int(arr), int(arr) + 1)
+            idx = int(arr)
+            if idx < 0:
+                idx += self.shape[0]
+            if idx < 0 or idx >= self.shape[0]:
+                raise IndexError(f"row index {int(arr)} out of bounds for axis 0 with size {self.shape[0]}")
+            return self.slice_csr(idx, idx + 1)
         return self.gather_csr(arr)
 
     def mask_rows(self, stays: np.ndarray) -> CompactCSR:
@@ -445,14 +450,14 @@ class CompactCSR:
             if lo < 0.0:
                 return None, True, "expression matrix contains negative values"
 
+            if blk.dtype != target_dt:
+                blk = blk.astype(target_dt, copy=False)
             if not blk.has_canonical_format:
                 blk.sum_duplicates()
             if np.count_nonzero(blk.data) < blk.nnz:
                 blk.eliminate_zeros()
             if not blk.has_sorted_indices:
                 blk.sort_indices()
-            if blk.dtype != target_dt:
-                blk = blk.astype(target_dt, copy=False)
 
             m = r1 - r0
             c_ind = np.asarray(blk.indptr, dtype=np.int64)
@@ -513,3 +518,96 @@ class CompactCSR:
             False,
             "",
         )
+
+
+class ThinnedView:
+    """Zero-copy on-the-fly thinned view over a base CSR or CompactCSR matrix (0 B duplicate count buffer!).
+
+    Applies exact binomial thinning kept(x, share[row], uniform(cells[row], genes[col], look)) inside each
+    bounded-nnz slice_csr / gather_csr window — bit-identical to pre-materializing a thinned copy while
+    eliminating the entire second count matrix (~1.8 GiB at 1.26M cells / 1B nnz).
+    """
+
+    def __init__(
+        self,
+        base,
+        share: np.ndarray,
+        cells: np.ndarray,
+        genes: np.ndarray,
+        look: int,
+        stays: np.ndarray,
+        row_totals: np.ndarray,
+    ):
+        self.base = base
+        self.shape = base.shape
+        self.dtype = base.dtype
+        self.indptr = base.indptr
+        self.nnz = int(base.nnz)
+        self.share = np.asarray(share, dtype=np.float64)
+        self.cells = np.asarray(cells, dtype=np.uint64)
+        self.genes = np.asarray(genes, dtype=np.uint64)
+        self.look = int(look)
+        self.stays = np.asarray(stays, dtype=bool)
+        self.row_totals = np.asarray(row_totals, dtype=np.float64)
+        self.has_sorted_indices = True
+
+    def _thin_sub(self, sub: sp.csr_matrix, orig_rows: np.ndarray) -> sp.csr_matrix:
+        if sub.nnz == 0:
+            return sub
+        from .depth import kept, uniform
+        lens = np.diff(sub.indptr)
+        m = len(orig_rows)
+        row_rel = np.repeat(np.arange(m, dtype=np.int64), lens)
+        abs_rows = orig_rows[row_rel]
+        data = sub.data.copy()
+        st_nz = self.stays[abs_rows]
+        if not st_nz.all():
+            data[~st_nz] = 0
+        cut = np.flatnonzero(st_nz & (self.share[abs_rows] < 1.0))
+        if len(cut) > 0:
+            r_c = abs_rows[cut]
+            data[cut] = kept(data[cut], self.share[r_c], uniform(self.cells[r_c], self.genes[sub.indices[cut]], self.look))
+        nz = data != 0
+        if nz.all():
+            return sp.csr_matrix((data, sub.indices, sub.indptr), shape=sub.shape)
+        c_dat = data[nz]
+        c_idx = sub.indices[nz]
+        row_nz = np.bincount(row_rel[nz], minlength=m)
+        c_ind = np.empty(m + 1, dtype=np.int64)
+        c_ind[0] = 0
+        np.cumsum(row_nz, out=c_ind[1:])
+        return sp.csr_matrix((c_dat, c_idx, c_ind), shape=sub.shape)
+
+    def slice_csr(self, start: int, stop: int, dtype=None) -> sp.csr_matrix:
+        if isinstance(self.base, CompactCSR):
+            sub = self.base.slice_csr(start, stop)
+        else:
+            a, b = int(self.base.indptr[start]), int(self.base.indptr[stop])
+            sub = sp.csr_matrix((self.base.data[a:b], self.base.indices[a:b], self.base.indptr[start:stop + 1] - a), shape=(stop - start, self.shape[1]))
+        out = self._thin_sub(sub, np.arange(start, stop, dtype=np.int64))
+        return out if dtype is None or out.dtype == dtype else out.astype(dtype, copy=False)
+
+    def gather_csr(self, rows: np.ndarray, dtype=None) -> sp.csr_matrix:
+        rows = np.asarray(rows, dtype=np.int64)
+        if isinstance(self.base, CompactCSR):
+            sub = self.base.gather_csr(rows)
+        else:
+            sub = self.base[rows]
+        out = self._thin_sub(sub, rows)
+        return out if dtype is None or out.dtype == dtype else out.astype(dtype, copy=False)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.shape[0])
+            if step == 1:
+                return self.slice_csr(start, stop)
+            return self.gather_csr(np.arange(start, stop, step, dtype=np.int64))
+        arr = np.asarray(key)
+        if arr.dtype == bool:
+            return self.gather_csr(np.flatnonzero(arr))
+        if arr.ndim == 0:
+            idx = int(arr)
+            if idx < 0:
+                idx += self.shape[0]
+            return self.slice_csr(idx, idx + 1)
+        return self.gather_csr(arr.astype(np.int64, copy=False))

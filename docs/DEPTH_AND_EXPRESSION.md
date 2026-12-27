@@ -103,7 +103,7 @@ For every leaf and every merge of the hierarchy that the test of abundance uses,
    is most of the contrast, one against several, however many, there is no test.
 4. Statistics become p-values and p-values become evidence. How far out a statistic is in its community is read from all other dealings in all communities together (upper tenth: exponential tail), for the study as for
    every reference set: each is judged by all the others, so that nothing sets the study apart. The evidence is the average over all power calibrators (Vovk and Sellke), whose mean is 1 if nothing changed, and the mean
-   over both questions. The evidence of the communities is combined over the hierarchy as in the test of abundance (`multires.py`).
+   over both questions. The evidence of the communities is combined over the hierarchy as in the test of abundance (`hierarchy.py`, `abundance.py`).
 5. **A population is called** if fewer than 5 % of the reference sets have any population as surely changed: family-wise over the whole data set.
 
 ## 4. Which genes, and where
@@ -166,7 +166,7 @@ lesions, mouse pancreas; as they are, with a type's genes halved, with one arm t
 | extreme-value floor fence | `z_mode + 2 / z_mode` | Gumbel upper-tail extrapolation from `SHALLOW` and `10 * SHALLOW` log-percentiles protecting the cell filter against single near-empty outliers | — |
 | Ledoit-Wolf ridge floor | `1e-6` | minimum shrinkage `rho` keeping `(1 - rho) K + rho mu I` invertible when all expressed genes are collinear | — |
 | donor variance floor | `min(max(weak, 1e-4), 0.05)` | minimum positive donor variance ratio in `Table.variances` keeping `among` full rank under indefinite `K` | — |
-| ranking Wakefield scales (`_RANK_WAKEFIELD_SCALES`) | `0.0625, 0.25, 1.0, 4.0` | multi-scale prior variances for unified Smyth-EB Wakefield ranking (`_rank_evidence_1dof`) in `multires.py` (single inclusion probability inside `resolution_posterior()`) | — |
+| ranking Wakefield scales (`_RANK_WAKEFIELD_SCALES`) | `0.0625, 0.25, 1.0, 4.0` | multi-scale prior variances for unified Smyth-EB Wakefield ranking (`_rank_evidence_1dof`) in `abundance.py/hierarchy.py` (single inclusion probability inside `resolution_posterior()`) | — |
 | minimum occupied histogram bins per child | `3` | continuous-Gaussian regularity guard preventing Schwarz BIC from splitting exact duplicate coordinates into Dirac-delta leaves (`quantize.py`) | — |
 | cells left out to judge the map | a tenth | cross-validation | 9 / 5 |
 | stop of the map's solver | a twentieth | of what is left to explain | 7 / 4 |
@@ -187,3 +187,20 @@ Four of them change more than a fifth of the called cells in one direction: at w
 of that happens in three of the four cohorts, with 4 to 6 donors a side and p-values next to .05, where all cells of a population are called or none, and
 nearly always towards more right calls; one of 24 variants of the test of expression gave one study without a change a call. Over 592 studies of 16 cohorts sizes from 1/4 to 1 and shares from G^(-1/4) to G^(-1/2)
 differ by at most .02 in recall. They stay on the list of open constants.
+
+
+### v0.17.0 Multi-Scale Forest, Alignment, Abundance & Spill Constants
+
+| Module | Symbol | Value | Role |
+|---|---|---:|---|
+| `gauge.py` | `walkers` (default arg) | `2` | Two-walker collision heat trace (`Tr(P^2)`) weighting geometric diversity in compositional reference anchoring |
+| `trees.py` | `AXES`, `REACH`, `BINS`, `NARROW` | `3`, `6.0`, `64`, `0.05` | Exact top covariance eigenvectors (`np.linalg.eigh`) per split, projection clip, 1D histogram bins, and minimum component share |
+| `trees.py` | `KEEP`, `CYCLES`, `CLOSE`, `EXACT`, `END` | `4`, `8`, `1e-2`, `1e-6`, `1000` | Maximum (top 4) starting points kept per node, initial multi-start EM cycles & tolerance, final winning-split EM convergence tolerance, and maximum final EM cycle cap |
+| `trees.py` | `TOGETHER`, `GOLDEN`, `AT_ONCE` | `2**11` (`2048`), `(sqrt(5)-1)/2`, `2**23` | Cell-batch tile size, golden-ratio stride, and vectorized accumulation chunk size |
+| `align.py` | `PAIRS`, `TURNS`, `CLOSE`, `PEERS` | `2**20`, `200`, `1e-6`, `128` | Alignment pair sample cap, solver turns, convergence tolerance, and peer cap (`65,536`-cell streaming chunks) |
+| `forest.py` | `EVEN`, `FEW_GUIDE`, `FEW`, `GUIDES`, `PASSES` | `4.0`, `2**13` (`8192`), `2**15` (`32768`), `8`, `64` | Gamma shape parameter for donor-weight Latin-hypercube draws, guide-tree fit cap, test-tree fit cap, guide count, and alignment passes (`bring_together` uses `65,536`-cell chunks) |
+| `api.py` | `TREES`, `LOOKS`, `STATES` | `32`, `8`, `2` | Multi-scale partition forest size, equal-depth thinning looks, and expression-test looks |
+| `abundance.py` | `SIZES`, `LARGEST`, `PILOT`, `WATCHED`, `AT_ONCE` | `(1, 1/4, 1/16, 1/64)`, `20.0`, `256`, `2**14`, `64` | Four-scale empirical-Bayes prior variance grid (`4**-k` for `k=0..3`), effect cap, pilot wild-bootstrap draws, watched cells, and wild-bootstrap draw batch size (Smyth 2004 variance moderation) |
+| `depth.py` | `alike` collinearity guard | `1e-12` | Returns `cur` unchanged when all projected contrast columns lie in `span(X0)` |
+| `expression.py` | `middle()` bins, `States` window & RAM caps | `2**12`, `2**21` nnz, `512 MiB` / `256 MiB` | Histogram centering bins, sparse-scatter window cap, live dense table cap (`512 MiB`), and `every=True` gene-tensor cap (`256 MiB`) |
+| `_packed.py` | `ThinnedView` | zero-copy | On-the-fly deterministic count thinning over `CompactCSR` without duplicating thinned count arrays |

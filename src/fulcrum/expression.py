@@ -37,8 +37,8 @@ from scipy.special import digamma, expit, fdtri, polygamma, stdtr, stdtrit
 from .calibration import StratifiedPermutationStream
 from .depth import alike, anew, kept, lots, mixed, totals, uniform
 from .glmm import nuisance_basis
-from .multires import lone_share, overlap_tree, resolution_posterior, stopping_prior
-from ._packed import CompactCSR
+from .hierarchy import lone_share, overlap_tree, resolution_posterior, stopping_prior
+from ._packed import CompactCSR, ThinnedView
 from .quantize import _cpu_worker_budget, bounded_map, worker_pool
 
 SIZES = 1.0, 0.25                # variances of the log fold-changes that are looked for: one e-fold, as for abundance, or half of one
@@ -289,20 +289,18 @@ class Table:
             b *= b
             np.multiply(b, v, out=t2[:, g])
         self.rescaled(t2, known)
-        each = [sum(sums(t2[:, g].copy(), known[g] * size, self.nu, self.G ** -0.5) for g in parts) for size in SIZES]
-        out[self.good, 0] = np.logaddexp.reduce(each) - math.log(len(SIZES))
+        each = sum(sums(t2[:, g].copy(), np.outer(SIZES, known[g]), self.nu, self.G ** -0.5) for g in parts)
+        out[self.good, 0] = np.logaddexp.reduce(each, axis=0) - math.log(len(SIZES))
         out[self.good, 1] = np.log(self.whole)
         return out
 
     def changes(self, j: slice):
-        """Log fold-changes per unit of the contrast in sets j and what is known about them, for all genes, without the shift that all genes have in common: where some genes fall, the
-        others rise in proportion. It is the median, weighted by precision."""
+        """Log fold-changes per unit of the contrast in sets j and what is known about them, for all genes, without the shift that all genes have in common."""
         for b, r in self.read(j, slice(None)):
-            b, r = b / self.unit, r * self.unit ** 2
-            order = np.argsort(b, axis=1)
-            known = np.cumsum(np.take_along_axis(np.sqrt(r), order, axis=1), axis=1, dtype=np.float64)
-            yield b - np.take_along_axis(b, np.take_along_axis(order, (known >= 0.5 * known[:, -1:]).argmax(axis=1)[:, None], axis=1), axis=1), r
-
+            b = b / self.unit
+            r = r * (self.unit ** 2)
+            b -= middle(b, np.sqrt(r))[:, None]
+            yield b, r
     def size(self) -> float:
         """Standard deviation of the genes' log fold-changes in the study, noise taken out."""
         b, r = (a[0].astype(np.float64) for a in list(self.changes(slice(1)))[1])
@@ -338,34 +336,51 @@ class Table:
         return b0, s[row] - f(math.log(2))
 
 
+def middle(b: np.ndarray, w: np.ndarray, bins: int = 2 ** 12) -> np.ndarray:
+    """Weighted median of every row, by counting instead of sorting (a straight line within one of so many parts of the range)."""
+    low = b.min(axis=1)
+    step = np.maximum((b.max(axis=1) - low) / bins, np.finfo(b.dtype).tiny)
+    at = ((b - low[:, None]) / step[:, None]).astype(np.int32)
+    np.minimum(at, bins - 1, out=at)
+    at += (np.arange(len(b), dtype=np.int32) * bins)[:, None]
+    here = np.bincount(at.ravel(), w.ravel(), len(b) * bins).reshape(len(b), bins)
+    upto = np.cumsum(here, axis=1)
+    k = (upto >= 0.5 * upto[:, -1:]).argmax(axis=1)
+    row = np.arange(len(b))
+    return (low + step * (k + 1 - (upto[row, k] - 0.5 * upto[:, -1]) / np.maximum(here[row, k], 1e-300))).astype(b.dtype)
+
+
 def log_bayes_factor(z, q, nu: float):
     """log likelihood ratio of a change from z = t^2 / (nu + t^2), t with nu degrees of freedom; q = 1 + variance of the change x information on it: how much wider t is spread by it."""
     return -0.5 * np.log(q) - 0.5 * (nu + 1) * np.log(1 - z * (1 - 1 / q))
 
 
 def sums(t2: np.ndarray, r: np.ndarray, nu: float, share: float) -> np.ndarray:
-    """Sum of log(1 - share + share BF) over the genes, for every set, from squared t values (sets x genes, used up) and what is known of a change of every gene, r: its variance over that of
-    its estimate. That is a smooth function of z = t^2 / (nu + t^2), other than for the few genes far out: a polynomial in z, so the sums over genes are products of matrices."""
+    """Sum of log(1 - share + share BF) over the genes, for every size that changes may have and every set, from squared t values (sets x genes, used up) and what is known of a change of every
+    gene, r: its variance over that of its estimate (sizes x genes). That is a smooth function of z = t^2 / (nu + t^2), other than for the few genes far out: a polynomial in z, so the sums over
+    genes are products of matrices."""
     f, q, top = np.float32, 1 + r, NEAR ** 2 / (nu + NEAR ** 2)
 
     def each(z, q):
         y = log_bayes_factor(z, q, nu) + math.log(share / (1 - share))
         return np.maximum(y, 0) + np.log(1 + np.exp(-np.abs(y))) + math.log1p(-share)
-    A = POWERS @ each((NODES[:, None] + 1) / 2 * top, q)             # powers of w = 2 z / top - 1, genes
-    out, w = np.full(len(t2), A[0].sum()), np.add(t2, f(nu))
+    A = np.tensordot(POWERS, each((NODES[:, None, None] + 1) / 2 * top, q), 1)                     # powers of w = 2 z / top - 1, sizes, genes
+    out, w = np.repeat(A[0].sum(axis=1)[:, None], len(t2), axis=1), np.add(t2, f(nu))
     np.divide(t2, w, out=w)
     far = np.flatnonzero(w > f(top))
     if len(far):
-        at, gene = np.divmod(far, len(r))
-        out += np.bincount(at, each(w.ravel()[far].astype(np.float64), q[gene]) - A.sum(axis=0)[gene], len(t2))       # A.sum: the polynomial at w = 1
+        at, gene = np.divmod(far, r.shape[1])
+        for o, more in zip(out, each(w.ravel()[far].astype(np.float64), q[:, gene]) - A.sum(axis=0)[:, gene]):               # A.sum: the polynomial at w = 1
+            o += np.bincount(at, more, len(t2))
         w.ravel()[far] = f(top)
     w *= f(2 / top)
     w -= f(1)
     A, power = A.astype(f), t2
     power[:] = w
     for k in range(1, DEGREE + 1):
-        out += power @ A[k]
-        power *= w
+        out += (power @ A[k].T).T
+        if k < DEGREE:
+            power *= w
     return out
 
 
@@ -423,7 +438,7 @@ def summed(X, group: np.ndarray, groups: int, rows: np.ndarray | None = None, pr
     rows = np.arange(X.shape[0]) if rows is None else rows
     r_ord = rows if presorted else rows[np.argsort(group, kind="stable")]
     begin = np.concatenate([[0], np.cumsum(np.bincount(group, minlength=groups))])
-    if isinstance(X, CompactCSR):
+    if isinstance(X, (CompactCSR, ThinnedView)):
         sub = X.gather_csr(r_ord)
         return sp.csr_matrix((np.ones(len(r_ord), dtype=sub.dtype), np.arange(len(r_ord), dtype=sub.indices.dtype), begin.astype(sub.indptr.dtype)), shape=(groups, len(r_ord))) @ sub
     return sp.csr_matrix((np.ones(len(r_ord), dtype=X.dtype), r_ord.astype(X.indices.dtype), begin.astype(X.indptr.dtype)), shape=(groups, X.shape[0])) @ X       # types as in X, or X would be copied
@@ -631,13 +646,13 @@ def shares(s: np.ndarray) -> np.ndarray:
     return w
 
 
-def evidence(T: np.ndarray) -> np.ndarray:
+def evidence(T: np.ndarray, merges: np.ndarray = np.empty((0, 2), dtype=np.int64)) -> np.ndarray:
     """Log evidence for a change, (1 + sets, nodes), from the statistics of communities, (1 + sets, nodes, questions): the study, then its reference sets.
 
     Every statistic is measured against those of all other dealings in its community. How far out such a value is, is read from all other dealings in all communities together, the upper
-    tenth of their law taken as exponential. So the study is judged by the sets as each of them is by the others and the study, and if nothing changed all of them are alike. A p-value
-    counts as evidence by the average over all power calibrators, the integral of k p^(k-1) over k in (0, 1) (Vovk and Sellke): its mean is 1 if nothing changed, whatever a change would
-    look like. So the evidence is the mean over both questions.
+    tenth of their law taken as exponential, with the median that they have there: one in which something changed does not move it. So the study is judged by the sets as each of them is by
+    the others and the study, and if nothing changed all of them are alike. A p-value counts as evidence by the average over all power calibrators, the integral of k p^(k-1) over k in
+    (0, 1) (Vovk and Sellke): its mean is 1 if nothing changed, whatever a change would look like. So the evidence is the mean over both questions. merges: how the communities join.
     """
     known, total = np.isfinite(T), np.full(T.shape[:2], -np.inf)
     T = np.where(known, T, 0.0)
@@ -646,7 +661,17 @@ def evidence(T: np.ndarray) -> np.ndarray:
     away = (T - mean) * known
     spread = np.sqrt(np.maximum(np.square(away).sum(axis=0) - np.square(away) * (n + 1) / n, 0.0) / n)         # of the others about their own mean
     ok = known & (spread > 1e-6 * np.maximum(np.abs(mean), 1e-3))
-    z = np.where(ok, np.clip(away * (n + 1) / n / np.where(ok, spread, 1.0), -1e9, 1e9), -np.inf)
+    away, spread = np.where(ok, away * (n + 1) / n, -np.inf), np.where(ok, spread, 0.0)
+    # A change shows in the dealings, too, for in some of them the donors are divided much as in the study. So a population that changed varies more among them than one does that holds others besides,
+    # and that one, measured by itself, would seem to be surer to have changed as a whole. If a part is farther out than the whole, both are measured by the scale of the part
+    top, by = away.copy(), spread.copy()
+    for t, (a, b) in enumerate(merges[:-1], start=len(merges) + 1):
+        left = top[:, a] >= top[:, b]
+        part, scale = np.where(left, top[:, a], top[:, b]), np.where(left, by[:, a], by[:, b])
+        inside = part > top[:, t]
+        spread[:, t] = np.where(inside, np.maximum(spread[:, t], scale), spread[:, t])
+        top[:, t], by[:, t] = np.where(inside, part, top[:, t]), np.where(inside, scale, spread[:, t])
+    z = np.where(ok, np.clip(away / np.where(ok, spread, 1.0), -1e9, 1e9), -np.inf)
     for k in range(T.shape[2]):
         row, use = z[:, :, k], ok[:, :, k]
         law, others = np.sort(row[use]), (use.sum() - use.sum(axis=1))[:, None]
@@ -655,12 +680,31 @@ def evidence(T: np.ndarray) -> np.ndarray:
         start = law[int(0.9 * len(law))]                             # of the tail
         above = len(law) - np.searchsorted(law, row) - np.stack([len(r) - np.searchsorted(np.sort(r), r) for r in row])        # values of the others that are not lower
         excess = np.maximum(np.where(use, row, start) - start, 0.0)
-        beyond, far = (a.sum() - a.sum(axis=1)[:, None] for a in (excess > 0, excess))                                         # number and sum of theirs in the tail
+        beyond, half = of_others(excess)
         with np.errstate(divide="ignore", invalid="ignore"):
-            log_p = np.where((excess > 0) & (beyond > 0), np.log(beyond / others) - excess * beyond / far, np.log((above + 1) / (others + 1)))
+            log_p = np.where((excess > 0) & (beyond > 0), np.log(beyond / others) - math.log(2) * excess / half, np.log((above + 1) / (others + 1)))
         total = np.logaddexp(total, np.where(use, calibrated(log_p), 0.0))
     return total - math.log(T.shape[2])
 
+
+def of_others(excess: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For every row (rows x 1): how many values above 0 there are in all other rows, and the median of these."""
+    which = np.flatnonzero(excess.ravel() > 0)
+    which = which[np.argsort(excess.ravel()[which], kind="stable")]
+    values, rows = excess.ravel()[which], which // excess.shape[1]
+    count = np.bincount(rows, minlength=len(excess))
+    own, out = np.split(np.argsort(rows, kind="stable"), np.cumsum(count)[:-1]), np.ones(len(excess))              # places of its own among all, from the lowest
+    for k, mine in enumerate(own):
+        left = len(values) - len(mine)
+        if left:
+            at = (left - 1) // 2
+            while True:                                              # own values up to there do not count
+                to = (left - 1) // 2 + np.searchsorted(mine, at, side="right")
+                if to == at:
+                    break
+                at = to
+            out[k] = values[at]
+    return (len(values) - count)[:, None], out[:, None]
 
 def calibrated(log_p: np.ndarray) -> np.ndarray:
     """log of (1 - p + p log p) / (p log(p)^2)."""
@@ -688,7 +732,7 @@ def shared_noise(merges: np.ndarray, stop: np.ndarray, lbf: np.ndarray) -> np.nd
 
 def in_rows(X):
     """The counts, cells x genes, canonical, without stored zeros, and wide enough to sum without overflow (CompactCSR for backed inputs)."""
-    if isinstance(X, CompactCSR):
+    if isinstance(X, (CompactCSR, ThinnedView)):
         return X
     copied = False
     if not sp.issparse(X) and not isinstance(X, np.ndarray):         # backed on disk -> single-pass 1-byte CompactCSR!
@@ -792,31 +836,34 @@ class StateTest:
         """leaf: of every cell of counts, the hierarchy of the leaves: that of qm. stays: the cells from which the leaves were made."""
         M, merges, parent, stop = len(qm.leaf_masses), np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64), None
         if M > 1:
-            merges, heights = overlap_tree(np.asarray(qm.gram_leaves, dtype=np.float64), np.asarray(qm.leaf_centroids, dtype=np.float64), np.asarray(qm.leaf_iso_vars, dtype=np.float64))
-            parent, stop = stopping_prior(merges, heights)
+            merges = overlap_tree(np.asarray(qm.gram_leaves, dtype=np.float64), np.asarray(qm.leaf_centroids, dtype=np.float64), np.asarray(qm.leaf_iso_vars, dtype=np.float64))
+            parent, stop = stopping_prior(merges)
         states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], self.seed, number, _cpu_worker_budget(), stays)
         T, size = states.statistics()
-        lbf = evidence(T)
+        lbf = evidence(T, merges)
         if M == 1:                                                   # one population
             doubt = expit(-lbf)
-            expected = size * (1 - doubt)
+            expected, as_it = size * (1 - doubt), doubt
         else:
             power = np.broadcast_to(shared_noise(merges, stop, lbf), (len(lbf), M - 1))
-            expected, doubt = resolution_posterior(merges, parent, stop, power, lbf, np.broadcast_to(size, lbf.shape), lone_share(M))
-        p = (1 + np.sum(doubt[1:].min(axis=1)[:, None] <= doubt[0] * (1 + 1e-9), axis=0)) / len(doubt)
+            expected, doubt, as_it = resolution_posterior(merges, parent, stop, power, lbf, np.broadcast_to(size, lbf.shape), lone_share(M))
+        p = np.max([(1 + np.sum(d[1:].min(axis=1)[:, None] <= doubt[0] * (1 + 1e-9), axis=0)) / len(d) for d in (doubt, as_it)], axis=0)
         return Look(states, parent, lbf[0], size, p, doubt[0], expected[0])
 
     def result(self, look: Look, qm, p: np.ndarray) -> StateChanges:
         """What is reported of a look with the leaves of qm. p: of every cell."""
         M, states, lbf, leaf, called = len(qm.leaf_masses), look.states, look.lbf, qm.cell_leaf_hard, p <= self.alpha
-        strongest = np.arange(len(lbf))
-        for v in range(len(look.parent) - 1, -1, -1):                # from the top down: the best community at or above every node
-            above = strongest[look.parent[v]] if look.parent[v] < len(look.parent) else v
-            strongest[v] = above if lbf[above] > lbf[v] else v
-        cells, hits = np.bincount(leaf, minlength=M), np.bincount(leaf[called], minlength=M)
-        community = np.where(hits > 0, strongest[:M], -1)
+        def best(rank):                                              # from the top down: the best community at or above every node
+            at = np.arange(len(lbf))
+            for v in range(len(look.parent) - 1, -1, -1):
+                above = at[look.parent[v]] if look.parent[v] < len(look.parent) else v
+                at[v] = above if rank[above] > rank[v] else v
+            return at
+        cells, hits, strongest = np.bincount(leaf, minlength=M), np.bincount(leaf[called], minlength=M), best(lbf)
         inside = lambda v: (states.first[:M] >= states.first[v]) & (states.first[:M] < states.first[v] + states.count[v])
-        genes = self.genes(look, np.array([hits[inside(v)].any() for v in range(len(lbf))]), np.unique(community[community >= 0]))
+        genes = self.genes(look, np.array([hits[inside(v)].any() for v in range(len(lbf))]), np.unique(strongest[:M][hits > 0]))
+        named = np.bincount(genes["community"].to_numpy()[genes["fdr"].to_numpy() <= self.alpha], minlength=len(lbf))
+        community = np.where(hits > 0, best(np.argsort(np.lexsort((lbf, named))))[:M], -1)
         found = [int(v) for v in np.unique(np.concatenate([community[community >= 0], genes["community"].to_numpy()]))]
         within = [inside(v) for v in found]
         table = pd.DataFrame({

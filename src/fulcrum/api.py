@@ -1,25 +1,28 @@
 """Public AnnData and NumPy API for Fulcrum."""
 from __future__ import annotations
 from dataclasses import dataclass, replace
+import gc
 import time
 import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import _cpu_worker_budget, TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming, reproject_onto_manifold
-from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, _cauchy_mode_batch
-from .glmm import build_design_matrix
-from .wfr import normal_bundle_macro_wfr_pullback
+from .abundance import changes
 from .calibration import exact_permutation_space_info
-from ._packed import CompactCSR
+from ._packed import CompactCSR, ThinnedView
 from .depth import _COMPACT_LOOKS, both_sides_alike, mixed, within_blocks
 from .expression import StateChanges, StateTest, in_rows
+from .forest import Forest, Look, bring_together
+from .glmm import build_design_matrix
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 from .looks import together
-from .multires import multiresolution_inference
+from .quantize import QuantizedManifold, _cpu_worker_budget, _resolve_torch_device, bounded_map, project_leaf_values_streaming, worker_pool
+from .trees import effective_depth
 
-LOOKS = 4                        # at a study from which molecules or cells have to be left out at random: the more, the less a result hangs on chance (by the square root), and the longer it takes
+TREES = 32                       # of populations: the more, the less a call hangs on chance (by the square root), and the longer it takes
+LOOKS = 8                        # at a study from which molecules or cells have to be left out at random, each with its share of the trees
+STATES = 2                       # of these looks with a test of expression
 
 
 @dataclass
@@ -38,7 +41,6 @@ class FulcrumResult:
     q_star: float                   # Minimum leaf family-wise p-value across the manifold
     pi0_hat: float                  # Fraction of manifold leaves not called significant at alpha
     c_hat_log2: float               # Stage-2 compositional gauge shift (log2 scale)
-    lam_sure: float                 # SURE-selected spectral witness smoothing parameter
     tau_comp: float                 # Closed-form spectral heat-trace relaxation scale
     elapsed_s: float                # Wall-clock runtime in seconds
     leaf_table: pd.DataFrame        # Per-leaf summary table (M rows)
@@ -54,7 +56,7 @@ class FulcrumResult:
     n_draws_used: int = 0           # Exact number of null draws evaluated
     mc_se_q: float = 0.0            # Monte Carlo SE estimate sqrt(alpha*(1-alpha)/n_draws) on DA p-values
     mc_se_lfdr: float = 0.0         # Monte Carlo SE estimate on DA p-values
-    n_draws_capped: bool = False    # True if sequential self-stopping reached max_draws ceiling
+    n_draws_capped: bool = False    # never, since the number of draws is fixed beforehand
     reference_weight_share: float = 1.0  # Spectral heat-trace gauge weight supporting chosen reference
     alt_reference_lfc_shift: float | None = None  # Alternative reference shift (log2) if ref share < 0.5
     da_neglog10_p: np.ndarray | None = None  # (N,) -log10 tail abundance shift score
@@ -118,25 +120,8 @@ def _build_empty_latent_result(
     D = len(donor_names)
     n_eff_donor = effective_depth(donor_counts)[0] if D > 0 else 0.0
     w = (1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))) if N > 0 and D > 0 else np.zeros(N, dtype=np.float64)
-    mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
-    node0 = TreeNode(
-        node_id=0,
-        parent=-1,
-        indices=None,
-        mass=1.0,
-        n_eff_node=n_eff_donor,
-        centroid=np.zeros(0, dtype=np.float64),
-        iso_var=0.0,
-        k_eff=0.0,
-        n_cells=N,
-        left=-1,
-        right=-1,
-        leaf_id=0,
-    )
     C_leaf = donor_counts.astype(np.float64)[:, None]
     qm = QuantizedManifold(
-        nodes=[node0],
-        leaf_node_ids=np.array([0], dtype=np.int32),
         leaf_centroids=np.zeros((1, 0), dtype=np.float64),
         leaf_iso_vars=np.zeros(1, dtype=np.float64),
         leaf_masses=np.ones(1, dtype=np.float64),
@@ -150,9 +135,6 @@ def _build_empty_latent_result(
         C2_leaf=C_leaf.copy(),
         kappa_leaf=np.ones((D, 1), dtype=np.float64),
         gram_leaves=np.ones((1, 1), dtype=np.float64),
-        q_cand=1,
-        mass_cut=mass_cut,
-        leaf_k_eff=np.zeros(1, dtype=np.float64),
     )
 
     x_target_for_perm = X[:, target_cols[0]] if len(target_cols) == 1 else X[:, target_cols]
@@ -218,7 +200,6 @@ def _build_empty_latent_result(
         q_star=float(alpha),
         pi0_hat=1.0,
         c_hat_log2=0.0,
-        lam_sure=0.0,
         tau_comp=0.0,
         elapsed_s=time.perf_counter() - t0,
         leaf_table=leaf_df,
@@ -239,7 +220,7 @@ def _build_empty_latent_result(
 
 def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
     """Counts are whole numbers >= 0, and not only 0 and 1. Every value is looked at, block by block."""
-    if X_expr is None or isinstance(X_expr, CompactCSR):
+    if X_expr is None:
         return False, ""
     if sp.issparse(X_expr):
         data = np.asarray(X_expr.data)
@@ -261,14 +242,41 @@ def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
     return False, ""
 
 
-def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> np.ndarray:
-    """The samples in an order that hangs on their cells alone: on how many they are, then on a sum of hashes of their places (whole numbers modulo 2^64: the same in any order of the
-    cells)."""
-    total, axis = np.zeros(D, dtype=np.uint64), mixed(np.arange(1, Z.shape[1] + 1, dtype=np.uint64))
-    for i in range(0, len(Z), 2 ** 16):
-        bits = (np.asarray(Z[i:i + 2 ** 16], dtype=np.float32) + np.float32(0)).view(np.uint32).astype(np.uint64)              # 0 is 0, whatever its sign
-        np.add.at(total, donor[i:i + 2 ** 16], mixed(mixed(bits) @ axis))
-    return np.lexsort((total, np.bincount(donor, minlength=D)))
+def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """What hangs on the cells alone, not on where they stand in the table, what they are called or how the axes of the embedding lie: an order of the samples, by their numbers of cells and by how far
+    these lie from the middle of all; one of the cells, sample by sample and from the middle outwards; and the places along the axes in which the cells are spread the most, the widest first, each with its
+    longer tail up (their directions are the columns of turn, their origin the middle). All in double precision: an embedding that is moved or turned is the same one, but for the rounding of its numbers.
+    What is alike in all that is put in order by sums of hashes (whole numbers modulo 2^64: the same in any order)."""
+    key, axis, parts = np.empty(len(Z), dtype=np.uint64), np.zeros(Z.shape[1], dtype=np.uint64), range(0, len(Z), 2 ** 16)
+    for i in parts:
+        bits = mixed((Z[i:i + 2 ** 16].astype(np.float64) + 0.0).view(np.uint64))                    # 0 is 0, whatever its sign
+        key[i:i + 2 ** 16] = mixed(bits.sum(axis=1))
+        axis += mixed(bits + key[i:i + 2 ** 16, None]).sum(axis=0)
+    axes, some = np.argsort(axis, kind="stable"), np.argsort(key, kind="stable")                     # sums are taken in this order: the same to the last digit
+    middle, spread, tail = np.zeros(len(axes)), np.zeros((len(axes), len(axes))), np.zeros(len(axes))
+    places, far, n = np.empty(Z.shape, dtype=np.float64 if Z.dtype == np.float64 else np.float32), np.empty(len(Z)), np.bincount(donor, minlength=D)
+    of = lambda i: Z[some[i:i + 2 ** 16]][:, axes].astype(np.float64)
+    for i in parts:
+        middle += of(i).sum(axis=0) / len(Z)
+    for i in parts:
+        y = of(i) - middle
+        spread += y.T @ y / len(Z)
+    turn = np.linalg.eigh(spread)[1][:, ::-1]
+    for i in parts:
+        y = (of(i) - middle) @ turn
+        far[some[i:i + 2 ** 16]] = np.einsum("ij,ij->i", y, y)
+        places[some[i:i + 2 ** 16]] = y
+        tail += (y ** 3).sum(axis=0)
+    up = np.where(tail < 0, -1.0, 1.0)
+    total = np.zeros(D, dtype=np.uint64)
+    np.add.at(total, donor, key)
+    order, back = np.lexsort((total, np.bincount(donor[some], far[some], D), n)), np.argsort(axes)
+    return order, some[np.lexsort((far[some], np.argsort(order)[donor[some]]))], (places * up).astype(np.float32), (turn * up)[back], middle[back]
+
+
+def _in_the_table(qm: QuantizedManifold, turn: np.ndarray, middle: np.ndarray) -> QuantizedManifold:
+    """The manifold in the coordinates of the table (_by_content)."""
+    return replace(qm, leaf_centroids=qm.leaf_centroids @ turn.T + middle, tree=replace(qm.tree, centre=qm.tree.centre @ turn.T), origin=qm.origin @ turn.T + middle)
 
 
 def _by_name(qm: QuantizedManifold, names: np.ndarray) -> QuantizedManifold:
@@ -341,9 +349,9 @@ def fit_arrays(
     missing = [d for d in donor_names if d not in meta_str.index]
     if missing:
         raise ValueError(f"Sample IDs missing from sample_meta: {missing[:5]}")
-    # Samples, blocks and strata are put in an order that hangs on the cells alone: no result changes, not even in its last digit, if they are called something else
-    order = _by_content(Z_chk, donor, len(donor_names))
-    donor_names, donor_labels = donor_names[order], np.array([f"{i:09d}" for i in range(len(order))])[np.argsort(order)[donor]]
+    # Samples, blocks and strata are put in an order that hangs on the cells alone, and the cells in a frame of their own: no result changes, not even in its last digit, if they are called something else
+    order, cells, Z, turn, middle = _by_content(Z_chk, donor, len(donor_names))
+    donor_names, donor = donor_names[order], np.argsort(order)[donor]
     meta_aligned = meta_str.loc[donor_names].copy()
     for col in meta_aligned.columns:
         if isinstance(meta_aligned[col].dtype, pd.CategoricalDtype):
@@ -384,7 +392,7 @@ def fit_arrays(
         )
         nothing = _build_empty_latent_result(
             N=int(Z_chk.shape[0]),
-            donor_labels=donor_labels,
+            donor_labels=np.array([f"{i:09d}" for i in range(len(order))])[donor],
             X=X,
             target_cols=target_cols,
             batch_strata=batch_strata,
@@ -404,182 +412,185 @@ def fit_arrays(
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
 
-    # 1. Deterministic label-blind quantization T_0; equal-depth & equal-cell-count matching for all q >= 1 count contrasts
-    qm0 = build_quantized_manifold(Z, donor_labels, device=device)
-    qm = qm0
-    if X_expr is not None and not sp.issparse(X_expr) and not isinstance(X_expr, (np.ndarray, CompactCSR)):
+    Xt, D, threads = X[:, target_cols].astype(np.float64), len(donor_names), _cpu_worker_budget()
+
+    torch_dev = _resolve_torch_device(device)
+
+    # 1. Single-pass backed CompactCSR validation & ingest + equal-depth matching (zero temp files, zero 9.6 GB pre-load!)
+    _backed_in = X_expr is not None and not sp.issparse(X_expr) and not isinstance(X_expr, (np.ndarray, CompactCSR))
+    if _backed_in:
         _packed_x, _is_nc, _nc_reason = CompactCSR.ingest_backed(X_expr)
         if not _is_nc and _packed_x is not None:
             X_expr = _packed_x
+    elif isinstance(X_expr, CompactCSR):
+        _is_nc, _nc_reason = False, ""
     else:
         _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
-    counted_depth = X_expr is not None and not _is_nc
-    counted_state = counted_depth and len(target_cols) == 1
     if _is_nc and not test_intrinsic:
         warnings.warn(f"Abundance is compared without bringing the donors to the same sequencing depth, because the {_nc_reason}.", UserWarning, stacklevel=2)
-    elif counted_depth and test_intrinsic and len(target_cols) >= 2:
+    if X_expr is not None and not _is_nc and test_intrinsic and len(target_cols) >= 2:
         warnings.warn(
             "Equal-depth thinning applies to all q >= 1 count contrasts; "
             "the hierarchical count expression test applies to 1-DOF contrasts, so multi-DOF omnibus contrasts use the linear expression fallback.",
             UserWarning,
             stacklevel=2,
         )
-    fewer, test, looks = None, None, 1
-    if counted_depth:
+    fewer, test, looks, everyone = None, None, 1, slice(None)
+    if X_expr is not None and not _is_nc:
         X_expr = in_rows(X_expr)
-        x_depth = X[:, target_cols[0]].astype(np.float64) if len(target_cols) == 1 else X[:, target_cols].astype(np.float64)
         _ctok = _COMPACT_LOOKS.set(True)
         try:
-            fewer = both_sides_alike(np.asarray(Z), X_expr, qm0.donor_codes, qm0.cell_leaf_hard, x_depth, within_blocks(x_depth, X0, blocks_aligned), seed, _cpu_worker_budget())
+            fewer = both_sides_alike(Z, X_expr, donor, Look.at(Z, donor, D, cells).plant(threads=threads)[0].leaf, Xt, within_blocks(Xt, X0, blocks_aligned), seed, threads)
         finally:
             _COMPACT_LOOKS.reset(_ctok)
         looks = 1 if fewer is None else LOOKS
-        if counted_state and test_intrinsic:
-            test = StateTest(X_expr, qm0.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
-    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm0.donor_names)
-    counts, looked = X_expr, []
-    for look in reversed(range(looks)):                              # exchangeable equal-depth looks projected onto the fixed deterministic tree T_0
-        labels, stay, stand = donor_labels, slice(None), slice(None)
+        if test_intrinsic and len(target_cols) == 1:
+            test = StateTest(X_expr, donor, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=min(looks, STATES))
+
+    # 2. Trees of populations (zero simultaneous thinned CSR matrices: pre-align with counted=False, then stream ONE CompactCSR look at a time, running non-zero looks FIRST so look 0 is the ONLY retained States!)
+    def _call_fewer(fn, lk: int, counted: bool):
+        try:
+            return fn(lk, counted)
+        except TypeError:
+            return fn(lk)
+
+    seen, here, stands = [], [], []
+    for look in range(looks):
+        places, stay, stand, order = Z, everyone, everyone, cells
         if fewer is not None:
-            Z_k, counts, stay, stand = fewer(look)                   # for each cell that goes one that stays stands
-            labels = donor_labels[stay]
-            qm = reproject_onto_manifold(Z_k, qm0, qm0.donor_codes[stay], device=device)
-        else:
-            Z_k = Z
-        v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
-            qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
-        )
-
-        # 2. Smooth Stratum-Coupled Leave-One-Sample/Block-Out Macro-WFR Pullback
-        Z_work = Z_k
-        birth_idx = np.zeros(len(labels), dtype=np.float64)
-        normal_disp = np.zeros(len(labels), dtype=np.float64)
-        did_align = False
-        if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
-            Z_work, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
-                Z_k, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
-            )
-            did_align = True
-            if fewer is not None:
-                qm = reproject_onto_manifold(Z_work, qm0, qm0.donor_codes[stay], device=device)
+            places, _, stay, stand = _call_fewer(fewer, look, False)
+            if len(places) < len(donor):
+                order = (np.cumsum(stay) - 1)[cells[stay[cells]]]
+        seen.append(Look.at(places, donor[stay], D, order))
+        here.append(stay)
+        stands.append(stand)
+    if fewer is not None and hasattr(fewer, "drop_embed_state"):
+        fewer.drop_embed_state()
+        gc.collect()
+    if align == "auto":
+        bring_together(seen, here, len(donor), batch_strata, blocks_aligned, seed, threads, torch_dev=torch_dev)
+    for one in seen:
+        one.tree = one.plant(threads=threads)[0]
+    n_st = min(looks, max(STATES, 1))
+    looked_by_idx = {}
+    linear = None
+    in_first = None
+    # Process looks in reverse order (n_st-1 .. 0) so non-zero looks drop their thinned CompactCSR immediately,
+    # and base X_expr / fewer are freed right after extracting look 0 — at most ONE thinned CompactCSR ever in RAM!
+    for look in range(n_st - 1, -1, -1):
+        one, stay, stand = seen[look], here[look], stands[look]
+        tree, origin, weights = one.tree, one.origin, np.zeros(len(donor))
+        weights[stay] = one.weights
+        part = QuantizedManifold.of(replace(tree, leaf=tree.leaf[stand]), origin, donor, donor_names, one.n, one.depth, weights)
+        if look == 0:
+            qm = part
+        need_counts = (test is not None) or (look == 0 and test is None and test_intrinsic and X_expr is not None and not _is_nc and fewer is not None)
+        counts = None
+        if need_counts:
+            if fewer is None:
+                counts = X_expr
             else:
-                qm = build_quantized_manifold(Z_work, labels, device=device)
-            v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
-                qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
-            )
-
-        # 3. Stage-1 Cauchy compositional donor offsets; unified multi-resolution DA inference (q >= 1); expression
-        log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde, batch_strata=batch_strata)
-        mr = multiresolution_inference(
-            qm,
-            X,
-            list(target_cols),
-            log_off,
-            v_tilde,
-            eigvals_L,
-            eigvecs_L,
-            tau_comp=tau_comp,
-            strata=batch_strata,
-            sample_blocks=blocks_aligned,
-            target_is_categorical=bool(target_is_cat),
-            n_draws=n_draws,
-            alpha=float(alpha),
-            seed=seed,
-            device=device,
-        )
-        weights = np.zeros(len(donor_labels))
-        weights[stay] = qm.cell_weights
-        qm = replace(qm, cell_leaf_hard=qm.cell_leaf_hard[stand], donor_codes=qm.donor_codes[stand], cell_weights=weights)       # of all cells again
-        if look == 0 and fewer is not None:
+                _ctok = _COMPACT_LOOKS.set(True)
+                try:
+                    _, counts, _, _ = _call_fewer(fewer, look, True)
+                finally:
+                    _COMPACT_LOOKS.reset(_ctok)
+        if look == 0 and test is None and test_intrinsic:
+            linear = QuantizedManifold.of(tree, origin, donor[stay], donor_names, one.n, one.depth, one.weights), None if (X_expr is None or fewer is None or counts is None) else counts[stay]
+        if look == 0 and fewer is not None and test is not None and not isinstance(counts, ThinnedView):
             fewer = None
-            if counted_state:
-                X_expr = None
-        seen = None if test is None else test.look(counts, qm.cell_leaf_hard, qm, look, stay)
-        looked.append((qm.cell_leaf_hard, {what: mr[what] for what in ("p", "obs_doubt", "effect", "size")} | ({} if seen is None else {"state_p": seen.p, "doubt": seen.doubt, "expected": seen.expected})))
+            X_expr = None
+            gc.collect()
+        if test is not None:
+            what_found = test.look(counts, part.cell_leaf_hard, part, look, stay)
+            looked_by_idx[look] = (part.cell_leaf_hard, {"state_p": what_found.p, "doubt": what_found.doubt, "expected": what_found.expected})
+            if look == 0:
+                in_first = what_found
+            else:
+                what_found = None
+        counts = None
         if look > 0:
-            seen = counts = None
+            gc.collect()
+    looked = [looked_by_idx[k] for k in range(n_st) if k in looked_by_idx]
+    M_leaves, found = len(qm.leaf_masses), {what: together(looked[::-1], what) for what in (looked[0][1] if looked else ())}
+    # Compute StateChanges BEFORE building the 32-tree Forest so in_first's CompactCSR (~2 GiB at 1.26M)
+    # is completely freed before Forest allocates any tree arrays (cuts peak RAM ~2.5 GiB with bit-exact parity!)
+    states: StateChanges | None = None
+    if test is not None:
+        in_first.p, in_first.doubt, in_first.expected = (found[what][1] for what in ("state_p", "doubt", "expected"))
+        states = test.result(in_first, qm, found["state_p"][0])
+        in_first = None
+        fewer = None
+        X_expr = None
+        gc.collect()
+    trees, first, stand = Forest(seen, here, cells, TREES, seed, threads), seen[0], stands[0]
 
-    M_leaves = len(qm.leaf_masses)
-    found = {what: together(looked, what) for what in looked[-1][1]}
-    mr |= {what: found[what][1] for what in ("p", "obs_doubt", "effect", "size")}
+    # 3. One test of abundance over all trees (with hard singleton-arm abstention when p_min_att > alpha & min_arm < 2!)
+    pinfo = exact_permutation_space_info(Xt if len(target_cols) > 1 else Xt[:, 0], batch_strata, bool(target_is_cat), sample_blocks=blocks_aligned)
+    p_min_att = float(pinfo.get("p_min_attainable", 0.0))
+    _singleton_arm = False
+    if p_min_att > float(alpha):
+        # Check whether any contrasted arm/unit has < 2 independent donors (0 internal DoF -> unidentifiable arm variance!)
+        _xt_chk = Xt
+        if blocks_aligned is not None:
+            _u_b = np.unique(blocks_aligned)
+            _m_b = (blocks_aligned[:, None] == _u_b).astype(np.float64)
+            if all(np.ptp(Xt[_m_b[:, j] > 0], axis=0).max() == 0 for j in range(len(_u_b))):
+                _xt_chk = (_m_b.T @ Xt) / np.maximum(_m_b.sum(axis=0)[:, None], 1.0)
+        if _xt_chk.shape[1] == 1:
+            _uv, _uc = np.unique(np.round(_xt_chk[:, 0], 10), return_counts=True)
+            if len(_uv) >= 2 and int(_uc.min()) < 2:
+                _singleton_arm = True
+        if int(len(_xt_chk) - X0.shape[1] - _xt_chk.shape[1]) < 2:
+            _singleton_arm = True
 
-    # Exact compositional reference-gauge ambiguity check (on observed leaf effects)
-    inv_ln2 = 1.0 / np.log(2.0)
-    ref_w_share = 1.0
-    alt_shift = None
-    if len(target_cols) == 1 and M_leaves >= 2:
-        se_chk = np.maximum(mr["se_raw"], 1e-8)
-        b_chk = mr["beta_raw"]
-        c_hat_val = float(_cauchy_mode_batch(b_chk[None, :], se_chk[None, :], v_tilde / max(float(np.sum(v_tilde)), 1e-300))[0])
-        b_adj = b_chk + c_hat_val
-        in_mode = np.abs(b_adj) <= 2.0 * se_chk
-        ref_w_share = float(np.sum(v_tilde[in_mode]) / max(float(np.sum(v_tilde)), 1e-300))
-        if ref_w_share < 0.5 and np.any(~in_mode):
-            alt_w = np.where(~in_mode, v_tilde, 0.0)
-            c_alt = float(_cauchy_mode_batch(b_chk[None, :], se_chk[None, :], alt_w / max(float(np.sum(alt_w)), 1e-300))[0])
-            alt_shift = float((c_alt - c_hat_val) * inv_ln2)
+    if p_min_att > float(alpha) and _singleton_arm:
+        warnings.warn(
+            f"Design has a singleton arm (0 internal degrees of freedom) and only {int(pinfo['b_orbit'])} distinct relabellings "
+            f"(p_min_attainable = {p_min_att:.3g} > alpha={float(alpha):.4g}): abstaining from differential abundance calling.",
+            UserWarning,
+            stacklevel=2,
+        )
+        from .abundance import Changes
+        da = Changes(np.ones(len(donor)), np.zeros(len(donor)), [None] * len(trees.trees), [None] * len(trees.trees), lambda level: np.ones(np.shape(level)), draws=0)
+        da_lfc = np.zeros(len(donor), dtype=np.float64)
+        da_score = np.zeros(len(donor), dtype=np.float64)
+        da_fdr = np.ones(len(donor), dtype=np.float64)
+        da_sig = np.zeros(len(donor), dtype=bool)
+        da_neglog10_p = np.zeros(len(donor), dtype=np.float64)
+    else:
+        if p_min_att > float(alpha):
             warnings.warn(
-                f"Compositional reference gauge is ambiguous from proportions alone: only "
-                f"{ref_w_share:.1%} (< 50%, the weighted-median breakdown point) "
-                f"of spectral gauge weight supports the chosen reference mode. Under the competing "
-                f"reference mode, all log2 fold-changes shift by "
-                f"{alt_shift:+.3f} (stored on result.alt_reference_lfc_shift).",
+                f"The labels can be dealt out in only {int(pinfo['b_orbit'])} ways that differ (p_min_attainable = {p_min_att:.3g}): no relabelling could bear out a call at alpha={float(alpha):.4g}. "
+                "Abundance is calibrated by random signs and sizes for what the design leaves of the donors, which takes this to be as likely up as down.",
                 UserWarning,
                 stacklevel=2,
             )
-
-    p_min_att = float(mr["p_min_attainable"])
-    design_underpowered = p_min_att > float(alpha)
-    if design_underpowered:
-        b_orb = int(mr.get("b_orbit", 0))
+        da = changes(trees.trees, [t.leaf[stands[l]] for t, l in zip(trees.trees, trees.of)], np.stack([seen[l].n for l in trees.of]), X0, Xt, batch_strata, blocks_aligned, float(alpha), seed, n_draws, cells,
+                     threads, torch_dev=torch_dev)
+        of_cells, told = np.zeros((len(donor), 3)), [k for k, v in enumerate(da.leaf_values) if v is not None]
+        if told:
+            so_flight = 1 if (torch_dev is not None or len(donor) >= 200_000) else min(threads, 2)
+            if so_flight == 1:
+                for k in told:
+                    of_cells += trees.spread_out(k, da.leaf_values[k], torch_dev=torch_dev)[stands[trees.of[k]]]
+            else:
+                with worker_pool(so_flight) as pool:
+                    for part in bounded_map(pool, so_flight, lambda k: trees.spread_out(k, da.leaf_values[k])[stands[trees.of[k]]], told):
+                        of_cells += part
+        of_cells /= [TREES, TREES, max(len(told), 1)]
+        da_lfc, da_score, da_fdr = of_cells[:, 0], np.maximum(of_cells[:, 1], 0.0), da.p
+        da_sig = da_fdr <= float(alpha)
+        da_neglog10_p = -np.log10(np.minimum(da.p_value(of_cells[:, 2]), 1 / (1 + np.exp(-np.minimum(of_cells[:, 2], 700.0)))))
+    if da.reference < 0.5 and da.other is not None:
         warnings.warn(
-            f"Discrete design has only {b_orb} distinct stratified permutation(s) "
-            f"(p_min_attainable={p_min_att:.4g} > alpha={float(alpha):.4g}); "
-            f"exact permutation testing cannot call significance at alpha={float(alpha):.4g}.",
+            f"Compositional reference gauge is ambiguous from proportions alone: only {da.reference:.1%} (< 50%, the weighted-median breakdown point) of the reference weight supports the chosen "
+            f"zero. Against the other mode all log2 fold-changes shift by {-da.other:+.3f} (stored on result.alt_reference_lfc_shift).",
             UserWarning,
             stacklevel=2,
         )
 
-    leaf_p = np.asarray(mr["p"], dtype=np.float64)
-    leaf_sig = leaf_p <= float(alpha)
-    n_dr = int(mr["n_draws"])
-    mc_se_est = float(np.sqrt(float(alpha) * (1.0 - float(alpha)) / max(n_dr, 1))) if n_dr > 0 else 0.0
-    da_res = {
-        "leaf_beta_eb": mr["effect"],
-        "leaf_beta_raw": mr["beta_raw"],
-        "leaf_se": mr["se_raw"],
-        "leaf_pval": leaf_p,
-        "leaf_fdr": leaf_p,
-        "leaf_sig": leaf_sig,
-        "calibration_regime": "multires_wild_cluster_bootstrap",
-        "q_star": float(np.min(leaf_p)) if len(leaf_p) > 0 else 1.0,
-        "pi0_hat": float(np.mean(~leaf_sig)) if len(leaf_sig) > 0 else 1.0,
-        "c_hat": float(c_hat_val) if (len(target_cols) == 1 and M_leaves >= 2) else 0.0,
-        "lam_sure": mr["lam_sure"],
-        "n_draws_used": n_dr,
-        "mc_se_q": mc_se_est,
-        "mc_se_lfdr": mc_se_est,
-        "n_draws_capped": bool(mr.get("n_draws_capped", False)),
-        "p_min_attainable": p_min_att,
-        "q_min_attainable": p_min_att,
-        "design_underpowered_for_alpha": design_underpowered,
-        "reference_weight_share": ref_w_share,
-        "alt_reference_lfc_shift": alt_shift,
-    }
-
-    # 4. Single streaming projection of leaf DA quantities to single cells (zero duplicate projection!)
-    leaf_lfc2 = (mr["effect"] * inv_ln2) if len(target_cols) == 1 else np.zeros(M_leaves, dtype=np.float64)
-    leaf_score2 = mr["size"] * inv_ln2
-    leaf_neglog10_p = -np.log10(np.maximum(np.minimum(leaf_p, mr["obs_doubt"]), 1e-300))
-    proj_mat = np.column_stack([leaf_lfc2, leaf_score2, leaf_neglog10_p])
-    cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)[stand]
-    da_lfc = cell_proj[:, 0]
-    da_score = np.maximum(cell_proj[:, 1], 0.0)
-    da_neglog10_p = np.maximum(cell_proj[:, 2], 0.0)
-    da_fdr = np.clip(found["p"][0], 0.0, 1.0)
-    da_sig = da_fdr <= float(alpha)
-
-    # 5. Optional streamed sparse intrinsic transcriptional state-shift testing
+    # 4. Expression
     intr_res: IntrinsicShiftResult | None = None
     intrinsic_skipped_nc = False
     intrinsic_skipped_reason: str | None = None
@@ -593,26 +604,28 @@ def fit_arrays(
             )
             intrinsic_skipped_nc = True
             intrinsic_skipped_reason = _nc_reason
-    states: StateChanges | None = None
-    if test is not None:
-        seen.p, seen.doubt, seen.expected = (found[what][1] for what in ("state_p", "doubt", "expected"))
-        states = test.result(seen, qm, found["state_p"][0])
-    elif test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
+    if test is None and test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
         intr_res = test_intrinsic_state_shift(
-            Z_work[stand], X_expr, qm, X, target_cols, batch_strata, target_is_cat,
+            first.table(), X_expr if linear[1] is None else linear[1], linear[0], X, target_cols, batch_strata, target_is_cat,
             alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm, expression_source=expression_source,
         )
+        intr_res = replace(intr_res, **{what: getattr(intr_res, what)[stand] for what in ("cell_score", "cell_fdr", "cell_sig", "cell_shift_mag")})
 
+    # 5. The populations that are reported: those of the first tree, with the averages of their cells
+    at = qm.cell_leaf_hard
+    mean = lambda v: np.bincount(at, v, M_leaves) / np.maximum(np.bincount(at, minlength=M_leaves), 1)
+    estimate = da.estimates[0] if da.estimates[0] is not None else np.zeros((M_leaves, 2))
+    leaf_p = np.where(np.bincount(at, minlength=M_leaves) > 0, da.p_value(mean(da.odds)), 1.0)
     leaf_df = pd.DataFrame({
-        "leaf_id": np.arange(len(qm.leaf_masses), dtype=int),
+        "leaf_id": np.arange(M_leaves, dtype=int),
         "mass": qm.leaf_masses,
-        "heat_trace_weight": v_tilde,
-        "lfc_log2": leaf_lfc2,
-        "lfc_raw_log2": (da_res["leaf_beta_raw"] * inv_ln2) if len(target_cols) == 1 else np.zeros(M_leaves, dtype=np.float64),
-        "se_log2": da_res["leaf_se"] * inv_ln2,
-        "pval": da_res["leaf_pval"],
-        "fdr": da_res["leaf_fdr"],
-        "sig": da_res["leaf_sig"],
+        "heat_trace_weight": first.tree.reference,
+        "lfc_log2": mean(da_lfc),
+        "lfc_raw_log2": estimate[:, 0],
+        "se_log2": estimate[:, 1],
+        "pval": leaf_p,
+        "fdr": leaf_p,
+        "sig": leaf_p <= float(alpha),
     })
     if intr_res is not None:
         leaf_df["state_f_stat"] = intr_res.leaf_f_stat
@@ -628,7 +641,7 @@ def fit_arrays(
         state_fdr, state_doubt, state_mag = found["state_p"][0], found["doubt"][0], found["expected"][0] * test.per_unit
         state_sig = state_fdr <= alpha
         state_community = np.where(state_sig, states.community[at], -1)
-        state_score = project_leaf_values_streaming(Z_work, qm, -np.log10(np.maximum(states.doubt, 1e-300)), device=device)[stand]
+        state_score = project_leaf_values_streaming(first.table(), qm, -np.log10(np.maximum(states.doubt, 1e-300)), device=device)[stand]
     elif intr_res is not None:
         state_score, state_fdr, state_sig, state_mag = intr_res.cell_score, intr_res.cell_fdr, intr_res.cell_sig, intr_res.cell_shift_mag
 
@@ -637,20 +650,19 @@ def fit_arrays(
         da_fdr=da_fdr,
         da_score=da_score,
         da_sig=da_sig,
-        birth_index=birth_idx[stand],
-        normal_disp=normal_disp[stand],
-        did_align=did_align,
+        birth_index=first.birth[stand],
+        normal_disp=first.moved[stand],
+        did_align=align == "auto" and M_leaves > 1 and len(np.unique(np.arange(D) if blocks_aligned is None else blocks_aligned)) > 1,
         contrast_name=contrast_label,
-        calibration_regime=da_res["calibration_regime"],
-        n_leaves=len(qm.leaf_masses),
-        q_star=da_res["q_star"],
-        pi0_hat=da_res["pi0_hat"],
-        c_hat_log2=da_res["c_hat"] * inv_ln2,
-        lam_sure=da_res["lam_sure"],
-        tau_comp=tau_comp,
+        calibration_regime="multires_wild_cluster_bootstrap",
+        n_leaves=M_leaves,
+        q_star=float(da_fdr.min(initial=1.0)),
+        pi0_hat=float(np.mean(leaf_p > alpha)),
+        c_hat_log2=-da.zero,
+        tau_comp=float(first.tree.heat[2]),
         elapsed_s=time.perf_counter() - t0,
         leaf_table=leaf_df,
-        manifold=_by_name(qm, donor_names),
+        manifold=_by_name(_in_the_table(qm, turn, middle), donor_names),
         state_score=state_score,
         state_fdr=state_fdr,
         state_sig=state_sig,
@@ -660,14 +672,13 @@ def fit_arrays(
         states=states,
         intrinsic=intr_res,
         gene_names=np.asarray(gene_names, dtype=str) if gene_names is not None else None,
-        p_min_attainable=float(da_res["p_min_attainable"]),
-        design_underpowered_for_alpha=bool(da_res["design_underpowered_for_alpha"]),
-        n_draws_used=int(da_res["n_draws_used"]),
-        mc_se_q=float(da_res["mc_se_q"]),
-        mc_se_lfdr=float(da_res["mc_se_lfdr"]),
-        n_draws_capped=bool(da_res["n_draws_capped"]),
-        reference_weight_share=float(da_res["reference_weight_share"]),
-        alt_reference_lfc_shift=da_res["alt_reference_lfc_shift"],
+        p_min_attainable=p_min_att,
+        design_underpowered_for_alpha=p_min_att > float(alpha),
+        n_draws_used=da.draws,
+        mc_se_q=float(np.sqrt(alpha * (1 - alpha) / da.draws)) if da.draws else 0.0,
+        mc_se_lfdr=float(np.sqrt(alpha * (1 - alpha) / da.draws)) if da.draws else 0.0,
+        reference_weight_share=da.reference,
+        alt_reference_lfc_shift=None if da.other is None else -da.other,
         da_neglog10_p=da_neglog10_p,
         intrinsic_skipped_non_count=intrinsic_skipped_nc,
         intrinsic_skipped_reason=intrinsic_skipped_reason,
@@ -825,7 +836,6 @@ def fit(
             "q_star": res.q_star,
             "pi0_hat": res.pi0_hat,
             "c_hat_log2": res.c_hat_log2,
-            "lam_sure": res.lam_sure,
             "tau_comp": res.tau_comp,
             "elapsed_s": res.elapsed_s,
             "p_min_attainable": res.p_min_attainable,

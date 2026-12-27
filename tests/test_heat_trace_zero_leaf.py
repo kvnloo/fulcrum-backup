@@ -72,9 +72,12 @@ def test_heat_trace_weights_normal_leaves_bit_exact():
     s1 = np.sum(P_dm, axis=0)
     s2 = np.sum(P_dm * P_dm, axis=0)
     donor_rep_ref = (s1 * s1) / (float(D) * s2)
-    diag_ht = (eigvecs * eigvecs) @ np.exp(-tau_comp * eigvals_L)
+    diag_ht = (eigvecs * eigvecs) @ np.exp(-2.0 * tau_comp * eigvals_L)
     pois_w = 1.0 - np.exp(-float(donor_counts.mean()) * masses)
     v_ref = diag_ht * pois_w * donor_rep_ref
     v_ref /= float(np.sum(v_ref))
 
     assert np.array_equal(v_new, v_ref)
+    v_w1, _, _, _ = compute_heat_trace_weights(gram, masses, n_eff_donor=float(donor_counts.mean()), C_leaf=C_leaf, donor_counts=donor_counts, walkers=1)
+    v_ref1 = ((eigvecs * eigvecs) @ np.exp(-tau_comp * eigvals_L)) * pois_w * donor_rep_ref
+    assert np.array_equal(v_w1, v_ref1 / float(np.sum(v_ref1)))

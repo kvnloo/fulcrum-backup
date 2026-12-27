@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.17.0 — 2026-12-26
+
+### Major Accuracy, Calibration & Invariance Upgrade (32-Tree Multi-Scale Forest + Zero-Copy `ThinnedView`)
+
+#### Architecture & Statistical Core
+- **Two-walker collision heat trace (`gauge.py`):** Upgrades default reference weighting to `walkers=2` (`Tr(P^2)`), resolving compositional reference ambiguity when >50% of cells expand (`R6` AUROC `0.3388 -> 0.6474`, AUPRC `0.6933 -> 0.8222`).
+- **32-tree multi-scale forest & streaming block alignment (`trees.py`, `align.py`, `forest.py`, `api.py`):** Replaces legacy single-tree + WFR (`multires.py`, `wfr.py` removed) with a deterministic content-seeded 32-tree forest (`FEW=32,768`), streaming 65,536-cell `bring_together` alignment, and `_by_content` canonical ordering (`0/20` degenerate O(K) rotation flips vs `17/20`; `0` DA & `0` state cell-shuffle flips (`0.0` max FDR diff vs `2.16e-5` in v0.16.0) on verified integer-UMI 3x-thinned Wilk).
+- **Calibrated empirical-Bayes abundance inference (`abundance.py`):** Four-scale prior grid with contrast-weighted variance completion (`E[v] == 1.0`), Ridge-deconvolved positive `side_scatter`, and singleton-arm abstention when `p_min_attainable > alpha` (e.g., `1-vs-15`, while `1-vs-19+` runs under equal-variance assumptions matching v0.16.0), achieving `61/1,200 (0.0508)` on `alike 3v30`, `0/200` on `1v15`, `9/300 (0.0300)` on `3v12`, `17/300 (0.0567)` on `4v12`, `0/200` on `3v3`, and `0/100` on pure-Multinomial nulls while raising 6-regime mean AUPRC `0.7758 -> 0.8288`, overall F1 `0.4126 -> 0.6515`, rare AUPRC `0.5287 -> 0.6598`, and Dann 25k AUPRC/F1 `0.9110/0.7979 -> 0.9319/0.8428`.
+- **Three-part expression bystander-spill reduction (9/60 synthetic 6v6 runs >5% spill at 97.8% target recall, 3/40 null runs) (`hierarchy.py`, `expression.py`):** Adds `surest`-child spread flooring, `of_others` LOO tail median, `as_first` dual-partition FWER, multi-size Chebyshev `sums()`, and `2^12`-bin histogram `middle()` while preserving v0.16.0's windowed `States.table()`, `bounded_map`, and full `475`-dealing gene budget.
+- **Zero-copy on-the-fly thinning & CUDA parity (`_packed.py`, `depth.py`, `abundance.py`):** Adds `ThinnedView` on `CompactCSR`, second-order Shanks log-count variance (`rises()`/`in_common()`), van der Corput `turned()`, negative-index / narrow-int `CompactCSR` fixes, and PyTorch `float64` CUDA kernels (`0` DA/state flips, `0.0` FDR diff across 55.2k cells on NVIDIA L4).
+- **1.26M-cell scaling:** Survives hard 8 GiB cgroup cap (`1.01B` nnz, 0 swap, 0 temp files) at `6.650 GiB` (beating v0.16.0's `6.870 GiB`), and speeds up real Perez 2022 1.26M fits on 16-CPU containers to `31.8 min` backed (`11.12 GiB`, `1.15x` faster) and `23.7 min` in-memory (`1.19x` faster fit-to-fit vs `28.2 min`) with bit-identical backed-vs-in-memory outputs (`8,406` DE genes).
+
+#### Honest Trade-Offs
+- Scaled-PCA Wilk 44k 5-seed call flips with counts rise (`12.93% -> 30.36%` DA, `0.42% -> 5.93%` state) due to a large borderline population near `p = 0.05` across thinning draws; embed-only Wilk is `0.13% -> 1.84%` and Dann 25k max flips fall `26 -> 23`.
+- Across 100 3x-thinned 10-donor real dealings with recomputed PCA, Kong is `1/50` DA & `2/50` state and Seq-Well Wilk on verified integer UMIs (`a.raw.X`) is `1/50` DA (`2.0%`) & `6/50` state (`12.0%`).
+- Real Perez 1.26M backed peak RAM rises `8.94 -> 11.12 GiB` (zero temp files) while backed runtime drops 13%, and 1M embed-only RAM rises `0.95 -> 1.57 GiB` (`0` FP).
+
+#### Verification
+- Full CPU-no-PyTorch `pytest`: `235 passed, 2 skipped (CUDA), 0 failed` (`237` collected) across 9 test files (including 8 new mutant-proof tests in `tests/test_v0170_rebuild.py`, 8/8 failing on v0.16.0).
+- Modal NVIDIA L4 CUDA CI: `python3 -W error -m build`, `twine check --strict`, `16/16` wheel SHA match, `19 passed, 0 failed`, `55.2k` `0.0` CPU==CUDA parity.
+
 ## v0.16.0 — 2026-12-26
 
 ### Added & Changed

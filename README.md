@@ -1,4 +1,4 @@
-# Fulcrum (v0.16.0)
+# Fulcrum (v0.17.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -11,6 +11,49 @@ https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 Fulcrum asks two questions of every region of a single-cell manifold: did these cells become more or less common (differential abundance, DA), and did their gene expression change (intrinsic state shift)? It is cluster-free, has zero dataset-specific tuning knobs, and scales to millions of cells and thousands of donors on CPU or GPU.
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
+
+## What's new in v0.17.0
+
+Fulcrum v0.17.0 rebuilds the manifold partitioning, donor alignment, abundance inference, and neighbor-spill expression stack into a 32-tree multi-scale forest while keeping v0.16.0's zero-disk `CompactCSR` memory engine and exact NVIDIA CUDA parity.
+
+- **32-tree multi-scale forest & two-walker reference gauge (`trees.py`, `align.py`, `forest.py`, `gauge.py`):** Replaces the single-tree + WFR pipeline with a deterministic content-seeded 32-tree forest, streaming block alignment (`bring_together`), and a two-walker collision heat trace (`walkers=2`). Across six biological regimes on real donor cohorts, mean AUPRC climbs from 0.7758 to 0.8288, overall F1 jumps from 0.4126 to 0.6515, rare-population AUPRC rises from 0.5287 to 0.6598, and majority-shift (>50% of cells) AUROC rises from 0.3388 to 0.6474.
+- **Calibrated small-arm & heteroscedastic abundance inference (`abundance.py`):** Four-scale empirical-Bayes abundance scoring paired with contrast-weighted variance completion, Ridge-deconvolved positive side-scatter, and singleton-arm abstention whenever p_min_attainable > alpha (e.g., 1-vs-15, while 1-vs-19+ runs under equal-variance assumptions matching v0.16.0) holds equal-variance 3-vs-30 false positives at 0.0508 (61 of 1,200 runs), singleton 1-vs-15 at 0 of 200, heteroscedastic 3-vs-12 at 0.0300, and pure-Multinomial nulls at 0 of 100 while unlocking calibrated 3-vs-3 calling (F1 0.0000 to 0.8695).
+- **Exact content-canonical invariance & neighbor-spill cure (`api.py`, `hierarchy.py`, `expression.py`, `depth.py`):** Content-canonical cell ordering (`_by_content`), second-order Shanks log-count variance, and three-part bystander spill reduction (9 of 60 synthetic 6-vs-6 runs >5% spill at 97.8% target recall, 3 of 40 null runs) eliminate degenerate rotation flips (17 of 20 to 0 of 20) and achieves exact 0.0 cell-shuffle FDR parity on 3x-thinned Wilk raw UMI counts (0 DA and 0 state flips, 0.0 max FDR diff vs 2.16e-5 in v0.16.0).
+- **Zero-copy on-the-fly thinning & faster 1.26M atlas runs (`_packed.py`, `depth.py`, CUDA):** `ThinnedView` streams depth-equalized counts directly from `CompactCSR` with zero duplicate count buffers, finishing a 1.26M-cell (1.01B nonzeros) backed fit inside a hard 8 GiB memory limit at 6.65 GiB with zero temporary files, speeding up real Perez 2022 1.26M backed fits from 36.6 to 31.8 min (2198.1 to 1910.9 s) and in-memory fits to 23.7 min (1420.9 s) with bit-identical backed-vs-in-memory SHA-256 outputs (8,406 DE genes), and preserving 0.0 CPU-vs-CUDA FDR parity on NVIDIA L4.
+
+![Fulcrum v0.17.0 multi-scale forest, null calibration, and 1.26M-cell scaling summary](figures/fig7_v0170_forest.png)
+
+### v0.17.0 Accuracy, Null Calibration & Scaling Summary (vs v0.16.0)
+
+| Benchmark (Google Spot 4-vCPU `cap_memory=True`) | v0.16.0 | v0.17.0 | Notes |
+|---|---:|---:|---|
+| Six-regime real-cohort mean AUPRC | 0.7758 | 0.8288 | Overall F1 0.4126 to 0.6515 |
+| Rare population AUPRC | 0.5287 | 0.6598 | F1 0.4701 to 0.5820 |
+| Global continuous gradient AUPRC | 0.8239 | 0.8483 | Within-lineage AUPRC 0.6919 to 0.6937 |
+| Small 3-vs-3 donor design F1 | 0.0000 | 0.8695 | AUPRC 0.9592 to 0.9741 |
+| Majority shift (>50% cells) AUROC | 0.3388 | 0.6474 | AUPRC 0.6933 to 0.8222 |
+| Dann 25k embryo AUPRC | 0.9110 | 0.9319 | F1 0.7979 to 0.8428; 5-seed max flips 26 to 23 |
+| Real-donor R7 null false-positive runs (of 12) | 3 | 1 | 50 real-donor perms: 2 DA, 1 state |
+| Equal-variance 3-vs-30 null FPR (1,200 runs) | 0.0483 | 0.0508 | Nominal alpha 0.05; 1-vs-15 abstains 0 of 200 |
+| Heteroscedastic 3-vs-12 null FPR (300 runs) | 0.0667 | 0.0300 | 4-vs-12 FPR 0.0850 to 0.0567 |
+| Degenerate O(K) rotation flips (of 20 seeds) | 17 | 0 | 3x-thinned Wilk cell-shuffle: 0 DA, 0 state flips |
+| Wilk 44k backed wall time (s) | 209.09 | 225.23 | Peak RAM 2.008 to 1.544 GiB (in-memory wall 217.86 to 185.00 s) |
+| Kong 46k backed wall time (s) | 88.01 | 87.37 | Peak RAM 1.502 to 1.804 GiB |
+| TMS 3.9k Smart-seq2 backed wall time (s) | 27.66 | 40.17 | Peak RAM 1.185 to 1.125 GiB |
+| 1M-cell embed-only null peak RAM (GiB) | 0.950 | 1.567 | 0 false positives; wall 7.32 to 33.96 s |
+
+| 1.26M-Cell Atlas Benchmark (Separate Hardware Blocks) | v0.16.0 | v0.17.0 | Notes |
+|---|---:|---:|---|
+| Synthetic 1.26M (1.01B nnz), hard 8 GiB cap peak RAM (GiB) | 6.870 | 6.650 | 8-vCPU Spot, 0 swap, 0 temp files; wall 792.2 s |
+| Real Perez 2022 1.26M backed fit time (s) | 2198.1 | 1910.9 | 16-CPU Modal; 1.15x faster, bit-exact match with in-memory (8,406 DE genes) |
+| Real Perez 2022 1.26M backed peak RAM (GiB) | 8.938 | 11.117 | 16-CPU Modal, 0 temp files (vs 28.33 GiB in-memory) |
+| Real Perez 2022 1.26M in-memory fit time (s) | 1691.4 | 1420.9 | 16-CPU Modal; 1.19x faster fit-to-fit (28.2 to 23.7 min) |
+
+**Honest v0.17.0 trade-offs & test coverage:**
+- On scaled-PCA Wilk 44k with raw counts, five-seed call flips rise from 12.93% to 30.36% for DA (0.42% to 5.93% for state) because a large borderline NK/CD8 population sits near p = 0.05 across random thinning draws; embed-only Wilk flips are 0.13% to 1.84% and Dann 25k max flips fall from 26 to 23.
+- Across 100 synthetic 3x-thinned 10-donor real-cell null dealings with recomputed PCA, Kong stays calibrated at 1 of 50 DA (2.0%) and 2 of 50 state (4.0%; the single fixed-seed 10-donor Kong split still calls 3,747 of 15,170 cells vs 3,808 in v0.16.0), and Seq-Well Wilk on verified integer UMI counts stays calibrated at 1 of 50 DA (2.0%) while calling 6 of 50 state (12.0%) under aggressive 3x thinning. On majority-shift (>50% cells), Kong's two runs remain inverted (2 of 6 runs below 0.5 AUROC vs 4 of 6 in v0.16.0).
+- Peak RAM on 16-CPU backed Perez rises from 8.94 to 11.12 GiB (still 2.55x below in-memory with zero temp files) while backed fit time drops 13%, and 1M embed-only RAM rises from 0.95 to 1.57 GiB for the 32-tree forest.
+- Full verification: 235 passed, 2 skipped (CUDA), 0 failed (237 collected) on CPU without PyTorch across 9 test files; 19 passed, 0 failed on NVIDIA L4 CUDA with 0.0 max DA/state FDR difference across 55.2k cells.
 
 ## What's new in v0.16.0
 
@@ -74,34 +117,33 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 
 ## Known issues (0.15.0)
 
-- **Multi-look 5-seed variability on Wilk published PCA and border-cell bleed (tracked for v0.16.0):** Fixed-Tree `T_0` cuts 5-seed abundance flips 1.8–6× on Stephenson (1.09%), Kang (3.49% L4 / 3.00% Spot), Hagai (8.26%), and Wilk refitted PCA (15.0% all-cells / 12.93% max-pair), while Wilk on its published 7-donor PCA rose from 51.5% to 64.0% DA and 3.1% to 28.4% state flips (expression flips stay 0.09–0.31% on Kang/Stephenson and 37.0% on Hagai). Because whole communities are called, 16.4% mean (17.2% pooled) of called cells in unseen-cohort studies lie outside the perturbed cell type (21.2% with 4 against 4 donors).
-- **Rare-cell ranking tradeoff & 3-group wall time (tracked for v0.16.0):** Unifying `rank()` with Smyth EB + 4-scale Wakefield lifts subtle within-lineage gradients (+3.7 pp AUPRC; +3.4 pp open-mirror `R3`) while trading off rare-cell and global-gradient ranking on small cohorts (Wilk+Kong −2.9/−2.6 pp; mouse muscle −8.8 pp rare / −8.7 pp global over 2 runs each). Three-group (`q >= 2`) depth-equalized fits take 4–5× longer (8.5–10.2 s → 38.7–51.9 s on 4 CPU cores) because v0.15.0 now runs 4-look thinning for `q >= 2`.
+- **Multi-look 5-seed variability on Wilk and border-cell bleed (border-cell spill reduced in v0.17.0; Wilk 5-seed variability remains open — see v0.17.0 trade-offs above):** Fixed-Tree `T_0` cuts 5-seed abundance flips 1.8–6× on Stephenson (1.09%), Kang (3.49% L4 / 3.00% Spot), Hagai (8.26%), and Wilk refitted PCA (15.0% all-cells / 12.93% max-pair), while Wilk on its published 7-donor PCA rose from 51.5% to 64.0% DA and 3.1% to 28.4% state flips (expression flips stay 0.09–0.31% on Kang/Stephenson and 37.0% on Hagai). Because whole communities are called, 16.4% mean (17.2% pooled) of called cells in unseen-cohort studies lie outside the perturbed cell type (21.2% with 4 against 4 donors).
+- **Rare-cell ranking tradeoff & 3-group wall time (rare-cell ranking addressed in v0.17.0; 3-group wall time from v0.15.0 — see v0.17.0 trade-offs above):** Unifying `rank()` with Smyth EB + 4-scale Wakefield lifts subtle within-lineage gradients (+3.7 pp AUPRC; +3.4 pp open-mirror `R3`) while trading off rare-cell and global-gradient ranking on small cohorts (Wilk+Kong −2.9/−2.6 pp; mouse muscle −8.8 pp rare / −8.7 pp global over 2 runs each). Three-group (`q >= 2`) depth-equalized fits take 4–5× longer (8.5–10.2 s → 38.7–51.9 s on 4 CPU cores) because v0.15.0 now runs 4-look thinning for `q >= 2`.
 - **Multi-DOF expression fallback & non-count inputs:** Contrasts with `q >= 2` degrees of freedom equalize sequencing depth and cell counts for abundance (0/24 false calls on 3-group depth nulls), while expression testing for `q >= 2` and non-count inputs (`allow_non_count=True`) still uses the v0.13.0 linear expression test (`HallPooled`, which assumes shared-direction arm skewness).
 - **Small cohorts & heavy-tailed donor variance:** Exact two-sided permutations abstain at α = 0.05 for 3 vs 3 donors (`p_min = 0.10`), and severe 3× unequal-arm donor variance still yields ~7–8% DA false calls (vs 5% nominal). Wilk+Kong 100 perms sit at 6/100 DA, 4/100 state, 4/100 gene (50 paired Spot perms at 4/50 DA, 1/50 state, 1/50 gene).
 
 ## Why Fulcrum?
 
 - **Clusters hide biology.** Cluster-based pseudobulk (DESeq2/edgeR, scCODA) misses sub-cluster rare states, continuous gradients, and transitional cells.
-- **Neighborhood DA breaks under closure.** On the 5× expansion fixture (50% → 83.3%), Milo and CNA falsely call 98.6–99.5% of unchanged cells depleted while Fulcrum calls **0.104%** (v0.14.0 archive, and warns via `alt_reference_lfc_shift` when > 50% expands).
+- **Neighborhood DA breaks under closure.** On the 5× expansion fixture (50% → 83.3%), Milo and CNA falsely call 98.6–99.5% of unchanged cells depleted while Fulcrum calls **0.104%** across 5 seeds (v0.14.0 archive; 1.2% mean across 10 seeds on v0.16.0, and warns via `alt_reference_lfc_shift` when > 50% expands).
 - **Abundance, depth, and expression get conflated.** Fulcrum equalizes depth when counts are given and separates abundance shifts from intrinsic expression changes with per-population gene attribution.
 
 ## How it works
 
-1. **Equalize sequencing depth and cell numbers (`depth.py`, `looks.py`).** When counts are given and one group is deeper or has more cells per donor than chance, surplus molecules and cells are thinned across 4 looks and mapped into your embedding by a learned ridge projection.
-2. **Quantize the manifold (`quantize.py`).** Cells split recursively along donor-balanced `float64` principal axes via Schwarz-BIC 7-start histogram EM, using a majority-guarded harmonic effective donor depth (`|S| > D/2`) and `n_eff_donor`-scaled mass floor.
-3. **Anchor the composition (`gauge.py`).** Label-blind spectral weights favor leaves that are distinct and replicated across donors, so an expanding population cannot shift the baseline of unchanged ones:
+1. **Equalize sequencing depth and cell numbers (`depth.py`, `_packed.py`, `looks.py`).** When raw counts are given and one group is deeper or has more cells per donor than chance, surplus molecules and cells are thinned across 8 van der Corput looks via zero-copy `ThinnedView` on `CompactCSR` and mapped into your embedding by a learned log-count projection with second-order Shanks noise correction.
+2. **Build a 32-tree multi-scale forest (`trees.py`, `forest.py`).** Cells partition recursively along exact top-3 covariance eigenvectors (`np.linalg.eigh`) via 64-bin Schwarz-BIC histogram EM across 32 randomized multi-scale trees seeded from canonicalized cell content (`_by_content`).
+3. **Align donor shifts (`align.py`, `forest.py`).** With `align="auto"`, `bring_together` streams 65,536-cell blocks through multi-pass donor-to-reference alignment using label-blind guide trees, without distorting true biological populations.
+4. **Anchor the composition (`gauge.py`).** Two-walker collision heat-trace spectral weights (`walkers=2`) favor leaves that are geometrically distinct and replicated across donors, so an expanding population cannot shift the baseline of unchanged ones:
 
 $$
-\tilde{v}_m \propto \left(1 - e^{-N_{\text{eff}} \omega_m}\right) \frac{D_{\text{eff}}(m)}{D} \left(e^{-\tau_{\text{comp}} L}\right)_{mm}
+\tilde{v}_m \propto \left(1 - e^{-N_{\text{eff}} \omega_m}\right) \frac{D_{\text{eff}}(m)}{D} \left(e^{-2 \tau_{\text{comp}} L}\right)_{mm}
 $$
 
-4. **Robust compositional gauge (`gauge.py`).** A spectral heat-trace Cauchy-weighted gauge fixes donor offsets without assuming most cell types are unchanged.
-5. **Two-pass pairwise Fréchet alignment (`wfr.py`).** With `align="auto"`, samples align via symmetric pairwise KL-UOT Sinkhorn with a centered-geometry coherence scale and James–Stein displacement and isotropic log-scale shrinkage.
-6. **Multi-resolution donor testing (`glmm.py`, `multires.py`).** A converged weighted-SVD Poisson-lognormal GLMM feeds average-linkage overlap community Bayes factors and a canonicalized Webb-6 Wild Cluster Bootstrap with Smyth EB moderation, unit-leverage completion, and adaptive sequential stopping.
-7. **Hierarchical expression testing (`expression.py`).** For every leaf and community, donors are compared with what their cell mix expects; total gene evidence is held against exact donor-label permutations to control family-wise error at 5%.
-8. **Population-addressed genes (`expression.py`).** Each called community estimates its fraction of changed genes by maximum likelihood, assigns each gene to its highest-odds community, and computes community-level permutation FDR.
+5. **Multi-resolution empirical-Bayes donor testing (`abundance.py`, `hierarchy.py`, `glmm.py`).** Four-scale empirical-Bayes abundance scoring across all 32 trees combines contrast-weighted variance completion, Ridge-deconvolved positive side-scatter, Smyth variance moderation, and a Webb-6 wild cluster bootstrap with singleton-arm abstention when `p_min_attainable > alpha`.
+6. **Hierarchical expression testing (`expression.py`, `hierarchy.py`).** For every leaf and community across 2 expression looks, donors are compared against their cell-mix expectation using `surest`-child spread flooring, leave-one-out tail medians (`of_others`), and dual-partition FWER (`as_first`) against donor-label permutations to control family-wise error at 5%.
+7. **Population-addressed genes (`expression.py`).** Each called community estimates its fraction of changed genes by maximum likelihood, assigns each gene to its highest-odds community, and computes community-level permutation FDR.
 
-[docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md) walks through steps 1, 7, and 8 in full detail.
+[docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md) walks through steps 1, 6, and 7 in full detail.
 
 ## Installation
 
@@ -140,7 +182,7 @@ res = fl.fit(
     use_rep="X_pca",            # or "X_scVI", etc.
     layer="counts",             # raw counts (default: adata.X); also enables depth equalization
     test_intrinsic=True,        # changes of expression and per-population changed genes
-    align="auto",               # two-pass pairwise Frechet WFR pullback ("none" to disable)
+    align="auto",               # streaming multi-pass donor alignment ("none" to disable)
     device="auto",              # auto-uses CUDA GPU on large cohorts, CPU otherwise
 )
 
@@ -313,23 +355,23 @@ With counts on 16 CPU cores, Perez 1.26M ran in **32.0 min / 32.2 GB** in v0.15.
 
 ## Limitations
 
-- **Small cohorts (`D_arm < 4` or `G_block < 6`) & multi-DOF contrasts:** With 3 vs 3 donors, exact two-sided permutation has `p_min = 1/10 = 0.10` and cannot reject at `alpha = 0.05`. Count expression uses random-direction signs when fewer than `1 / alpha` permutations exist, abstains on 1-vs-N or 2-pair designs, and multi-DOF (`q >= 2`) contrasts equalize depth for abundance while falling back to the v0.13.0 linear expression test.
+- **Small cohorts (`D_arm < 4` or `G_block < 6`) & multi-DOF contrasts:** On 3-vs-3 donors (`min_arm >= 2`), Fulcrum runs calibrated Webb-6 wild cluster bootstrap abundance testing with a small-sample warning (0/200 equal-spread null FP, 0.8695 F1); singleton-arm designs (`min_arm < 2`) abstain whenever `p_min_attainable > alpha` (e.g. 1-vs-15), while 1-vs-19+ runs under equal-variance assumptions matching v0.16.0. Count expression uses random-direction signs when fewer than `1 / alpha` permutations exist, abstains on 1-vs-N or 2-pair designs, and multi-DOF (`q >= 2`) contrasts equalize depth for abundance while falling back to the linear expression test.
 - **Non-count & uniform-shift limits:** Depth-shifted `log1p`, binary 0/1, and `sqrt` inputs need raw counts via `layer=` or `log_depth` in `design`. A uniform shift across ≥ 60% of genes cannot be separated from library size without spike-ins.
 - **Identical majority shifts:** `reference_weight_share < 0.5` warns (with `alt_reference_lfc_shift`) when no coherent mode holds ≥ 50% of reference weight.
 - **Unordered nominal omnibus coding:** Bare unordered categorical omnibus targets (`x`, `Q('x')`, `C(x)`) are coded with sorted levels; ordered factors, scalar contrasts, and explicit Patsy specs keep their requested coding.
 
 <details><summary>Fixed internal constants</summary>
 
-Fulcrum exposes zero dataset-specific tuning knobs. Fixed conventions in `src/fulcrum/` are audited below (**25** open sensitive constants remain tracked: 19 from v0.13.0, 2 in `multires.py`, and 4 in `expression.py`).
+Fulcrum exposes zero dataset-specific tuning knobs. Fixed architectural conventions in `src/fulcrum/` are listed below (full symbol-by-symbol audit in [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md#what-is-fixed)):
 
 | Module | Fixed constants | Role |
 |---|---|---|
-| `quantize.py` | Harmonic `effective_depth` (`card(S) > D/2`); `min(1/n_eff_donor, 0.5)`; top min(3, k_act) axes; 256 bins (≥ 3 occupied per child); 7-start EM; relative var floor `1e-6` (`1e-12` absolute); `lp >= -50`; GPU N ≥ 50k | Stray- & deep-minority-safe leaves (7 of 25 tracked) |
-| `wfr.py` | Two-pass KL-UOT (`n_passes = 2`, tol 1e-6); coherence `r_pair` (`q25`, `0.5*d_intra`, `2*r_pair`, `4*global_iso`, `0.1*tau`); `dm_counts >= 4`; ±1.5 clip; 64-peer | Pairwise Fréchet alignment (6 of 25 tracked) |
-| `gauge.py`, `glmm.py` | Cauchy floor `0.25*se_med^2`, 0.5 breakdown, zero-leaf pruning; thin-SVD PQL (tol 1e-10, 500 cap, damp 0.5), `eta` in [-12, 18], `sigma2_0` in [0, 4], lev ≤ 0.90 | Compositional gauge & nuisance NB-GLMM (3 of 25 tracked) |
-| `multires.py` | `LOG_EFFECT_VAR = 1.0`; 4-scale Wakefield `(0.0625, 0.25, 1.0, 4.0)`; prior `(1 - 1/M)/log(M)`; Webb-6 (`±sqrt(0.5, 1, 1.5)`); `0.1 × τ_comp`; 0.9 clamp; adaptive Wilson stop (32,768 cap); 15-pt SURE; tiling | Multi-resolution community inference (2 of 25 tracked) |
-| `_packed.py`, `depth.py`, `expression.py`, `looks.py` | Effect sizes 1 & 1/4; changed-gene prior G^(-1/2); 4 looks; log scale; [full list & sensitivity](docs/DEPTH_AND_EXPRESSION.md#what-is-fixed) | Equal depth & hierarchical expression (4 of 25 tracked) |
-| `calibration.py`, `intrinsic.py` | Exact orbit `p_min`; 36-pt GCV; NB zero-truncation exposure debiasing (`it <= 1`); cross-gene median-pooled Hall (1992) gene `t` | Omnibus calibration & linear fallback (3 of 25 tracked) |
+| `trees.py`, `forest.py`, `api.py` | `TREES=32`, `AXES=3` (`eigh`), `BINS=64`, `REACH=6.0`, `NARROW=0.05`, `KEEP=4`, `CYCLES=8`, `CLOSE=1e-2`, `EXACT=1e-6`, `END=1000`, `FEW_GUIDE=8192`, `FEW=32768`, `EVEN=4.0`, `GUIDES=8`, `PASSES=64` | Multi-scale 32-tree manifold partitioning & donor-weight sampling |
+| `align.py` | `PAIRS=2^20`, `TURNS=200`, `CLOSE=1e-6`, `PEERS=128`, `65,536`-cell streaming chunks | Label-blind multi-pass donor alignment |
+| `gauge.py`, `glmm.py` | Two-walker heat trace (`walkers=2`), Cauchy floor `0.25*se_med^2`, 0.5 breakdown, zero-leaf pruning; thin-SVD PQL (tol 1e-10, 500 cap, damp 0.5) | Compositional reference gauge & nuisance NB-GLMM |
+| `abundance.py`, `hierarchy.py` | `SIZES=(1, 1/4, 1/16, 1/64)`, `LARGEST=20.0`, `PILOT=256`, `WATCHED=2^14`, `AT_ONCE=64`, Webb-6 wild bootstrap, Smyth 2004 variance moderation | Multi-resolution empirical-Bayes abundance inference & hierarchy aggregation |
+| `_packed.py`, `depth.py`, `expression.py`, `looks.py` | `LOOKS=8`, `STATES=2`, `2^12` histogram bins, `2^21`-nnz windows, `512 MiB` / `256 MiB` caps, zero-copy `ThinnedView` on 1-byte `CompactCSR` | Equal-depth thinning & hierarchical expression testing |
+| `calibration.py`, `intrinsic.py`, `quantize.py` | Exact orbit `p_min`, 36-pt GCV, cross-gene median-pooled Hall (1992) gene `t`, `QuantizedManifold` container & worker pools | Omnibus calibration, linear fallback & manifold containers |
 
 </details>
 
@@ -341,7 +383,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.16.0},
+  version = {0.17.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

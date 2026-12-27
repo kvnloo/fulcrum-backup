@@ -10,6 +10,7 @@ def compute_heat_trace_weights(
     n_eff_donor: float,
     C_leaf: np.ndarray | None = None,
     donor_counts: np.ndarray | None = None,
+    walkers: int = 2,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """
     Dimension-free, repartition-invariant, strictly label-blind Spectral Heat-Trace weights:
@@ -37,7 +38,7 @@ def compute_heat_trace_weights(
         tr_L = float(np.sum(eigvals_L))
         tr_L2 = float(np.sum(eigvals_L * eigvals_L))
         tau_comp = (tr_L / tr_L2) * math.log(float(M)) if tr_L2 > 1e-12 else 1.0
-        exp_ev = np.exp(-tau_comp * eigvals_L)
+        exp_ev = np.exp(-float(walkers) * tau_comp * eigvals_L)
         diag_ht = (eigvecs * eigvecs) @ exp_ev
     elif n_act >= 2:
         # Exclude zero-support leaves so they do not inject spurious eigval=1.0 into tr_L / tau_comp.
@@ -56,7 +57,7 @@ def compute_heat_trace_weights(
         eigvecs = np.zeros((M, M), dtype=np.float64)
         eigvecs[np.ix_(act_idx, np.arange(n_act))] = evec_a
         diag_ht = np.zeros(M, dtype=np.float64)
-        diag_ht[act_idx] = (evec_a * evec_a) @ np.exp(-tau_comp * ev_l_a)
+        diag_ht[act_idx] = (evec_a * evec_a) @ np.exp(-float(walkers) * tau_comp * ev_l_a)
     else:
         eigvals_L = np.zeros(M, dtype=np.float64)
         eigvecs = np.eye(M, dtype=np.float64)

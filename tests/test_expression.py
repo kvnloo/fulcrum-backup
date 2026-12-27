@@ -325,7 +325,7 @@ def test_sums_over_genes():
         r = np.exp(rng.normal(2, 3, 300))
         r[:2] = 0, 1e6
         want = np.log(1 - share + share * np.exp(np.minimum(student.logpdf(t, nu, scale=np.sqrt(1 + r)) - student.logpdf(t, nu), 700))).sum(axis=1)
-        np.testing.assert_allclose(ex.sums(np.square(t).astype(np.float32), r, nu, share), want, rtol=1e-4, atol=1e-2)
+        np.testing.assert_allclose(ex.sums(np.square(t).astype(np.float32), r[None, :], nu, share)[0], want, rtol=1e-4, atol=1e-2)
 
 
 def test_sums_over_cells():
