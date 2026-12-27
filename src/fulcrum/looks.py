@@ -15,11 +15,10 @@ from .expression import calibrated
 def together(looks: list, what: str) -> tuple[np.ndarray, np.ndarray]:
     """What the looks found, for every cell and for every leaf of the last one. looks: (leaf of every cell, what was found about the leaves).
 
-    A p-value is as much evidence as the average over all power calibrators says (expression.calibrated). If nothing changed, that has mean 1 in every look, and so has its average over the
-    looks, however they depend on each other. Reported is the p-value that alone would be as much evidence. It is right if all looks agree, and too large if chance makes them differ (for four
-    looks that have nothing in common .037 instead of .05). It would be too small for looks that contradict each other (up to .09); this rests on looks at the same donors and cells, each
-    without other molecules, not doing so: what is found in one is more likely in the others. (To compare averages with those of the reference sets would not do: donors that leave no
-    molecules out are the same in every look, so for some reference sets less is averaged out than for the study.)"""
+    For p-values, return the p-equivalent of the mean evidence. With valid marginal p-values the mean evidence
+    has expectation at most one under the null. Inverting the calibrator preserves the input for identical looks
+    in exact arithmetic, but need not give a valid p-value even at high positive correlation. See
+    under_any_dependence for a conservative per-cell alternative and tests/test_looks.py for a finite example."""
     leaf, own = looks[-1][0], looks[-1][1][what]
     if len(looks) == 1:
         return own[leaf], own
@@ -28,6 +27,29 @@ def together(looks: list, what: str) -> tuple[np.ndarray, np.ndarray]:
     n = np.bincount(leaf, minlength=len(own))
     leaves = np.bincount(leaf, cells, len(own)) / np.maximum(n, 1)
     return (worth(cells), np.where(n > 0, worth(np.where(n > 0, leaves, 1.0)), own)) if p else (cells, np.where(n > 0, leaves, own))
+
+
+def under_any_dependence(looks: list, what: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-cell mean evidence and its reciprocal capped at one.
+
+    For prespecified looks with valid p-values for the same cell under the same null, the latter is a
+    conservative p-value by Markov's inequality. This does not adjust for testing many cells or selection.
+    As in together, calibrated uses the lower limit 1/2 near p = 1. Round subnormal inputs up to
+    the smallest normal float to keep the evidence finite. Both approximations reduce evidence.
+    """
+    if not looks or not what.endswith("p"):
+        raise ValueError("expected at least one look and a p-value field")
+    total = np.zeros(len(looks[0][0]))
+    for at, found in looks:
+        p = np.asarray(found[what], dtype=float)
+        at = np.asarray(at)
+        if (at.shape != total.shape or at.dtype.kind not in "iu" or p.ndim != 1
+                or np.any(at < 0) or np.any(at >= len(p))):
+            raise ValueError("expected one valid leaf index per cell in each look")
+        if not np.all((0 < p) & (p <= 1)):
+            raise ValueError("expected p-values in (0, 1]")
+        total += np.exp(calibrated(np.log(np.maximum(p, np.finfo(float).tiny))))[at] / len(looks)
+    return total, np.minimum(1.0, 1.0 / total)
 
 
 def worth(evidence: np.ndarray) -> np.ndarray:

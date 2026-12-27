@@ -49,11 +49,19 @@ reports the populations that changed and the genes that did it.
 ## 1b. Several looks (`looks.py`)
 
 Leaves react to every small change of the places, and thinning throws information away, so what one look finds depends on chance: in 12 real studies with a depth gap, two seeds disagreed on 39 % of the called cells. A
-study in which molecules or cells have to be left out is therefore looked at four times, each time without others, from the leaves over the alignment to the p-values of both tests. Each look's p-values are exact by
-themselves. As evidence a p-value is worth the average over all power calibrators (Vovk and Sellke), whose mean is 1 if nothing changed; so is the mean over looks, however they depend on each other. Every cell gets the
-mean over the looks of the evidence for the populations in which they have it, reported as the p-value that alone would be as much evidence. This last step is right if the looks agree and too careful if chance makes
-them differ, but it rests on looks not contradicting each other. They are looks at the same donors and cells, each without other molecules, so what is found in one is more likely in the others. In simulations with
+study in which molecules or cells have to be left out is therefore looked at four times, each time without others, from the leaves over the alignment to the p-values of both tests. For a fixed cell with valid p-values in each look, the average over the power calibrators
+(Vovk and Sellke) has expectation at most one under the null. Averaging that evidence across looks preserves this bound under any dependence.
+Each cell gets the p-value worth the same evidence as this average. The calibration of that last step depends on how the looks vary together.
+In simulations with
 correlations between the looks from 0 to 1, any number of relabellings and two to eight looks, 0 to 5.1 % of null studies are called at the level of 5 %; four looks that exclude each other would give 8.9 %.
+
+High correlation alone cannot guarantee the nominal rate. On 100 equally likely outcomes, take ranks 1 through 100 divided by 100 for the first
+look. Reverse the first eight ranks for the second. Both have valid p-values and their correlation exceeds .998. On those eight outcomes their
+average p-value is .045. Convexity of the calibrator implies that the inverse of their average evidence is at most .045.
+The other ranks agree, so eight outcomes cross .05. This example tests the aggregation rule independently of how the study was sampled.
+
+`looks.under_any_dependence` returns the mean evidence and its reciprocal capped at one. Markov's inequality gives the second quantity a valid
+per-cell interpretation for fixed looks and valid inputs. The helper leaves the reported results unchanged.
 
 What is reported as populations, communities and genes are those of the last look, each population with the average over its cells. In the same 12 studies recall rose from .66 to .76, and two seeds now disagree on
 16 % of the called cells: every seed finds the change, its border can differ.
