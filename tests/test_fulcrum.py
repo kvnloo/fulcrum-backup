@@ -4660,3 +4660,301 @@ def test_v0150_eb_wakefield_rank_subtle_gradient():
     eff_ref = np.sum((wt / np.maximum(np.sum(wt, axis=0, keepdims=True), 1e-300)) * np.stack(effs_s, axis=0), axis=0)
     np.testing.assert_allclose(lbf[:, :com.M], lbf_ref[:, :com.M], rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(eff, eff_ref, rtol=1e-10, atol=1e-12)
+
+
+def test_f1_active_node_smyth_eb_masking_resists_80pct_empty_leaves():
+    """F1: 80% empty ghost leaves do not collapse Smyth EB d0 -> 1e6 or distort active-leaf variance (q=1 and q=2),
+    and < 2 active nodes remain finite with neutral empty-node outputs."""
+    from dataclasses import replace
+    from fulcrum.quantize import QuantizedManifold
+    from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
+    from fulcrum.multires import Communities
+    from fulcrum.glmm import smyth_eb_shrink_batch
+
+    rng = np.random.default_rng(42)
+    D, M_act, M_emp = 12, 5, 20
+    M = M_act + M_emp
+    C_act = rng.poisson(rng.lognormal(np.log(30.0), 0.5, (D, M_act))).astype(np.float64)
+    donor_counts = np.maximum(C_act.sum(axis=1).astype(np.int64), 10)
+    G_act = np.diag(C_act.sum(axis=0)) + 0.1 * np.ones((M_act, M_act))
+    qm_act = QuantizedManifold(
+        nodes=[], leaf_node_ids=np.arange(M_act, dtype=np.int32),
+        leaf_centroids=rng.normal(0.0, 3.0, (M_act, 4)), leaf_iso_vars=np.ones(M_act),
+        leaf_masses=C_act.sum(0) / C_act.sum(), cell_leaf_hard=np.zeros(10, dtype=np.int32),
+        donor_codes=np.zeros(10, dtype=np.int32), donor_names=np.array([f"D{i:02d}" for i in range(D)]),
+        donor_counts=donor_counts, n_eff_donor=float(donor_counts.mean()), cell_weights=np.ones(10) / 10.0,
+        C_leaf=C_act, C2_leaf=C_act.copy(), kappa_leaf=np.ones((D, M_act)), gram_leaves=G_act,
+        q_cand=M_act, mass_cut=0.99,
+    )
+    C_pad = np.hstack([C_act, np.zeros((D, M_emp))])
+    G_pad = np.zeros((M, M)); G_pad[:M_act, :M_act] = G_act
+    qm_pad = replace(
+        qm_act,
+        leaf_node_ids=np.arange(M, dtype=np.int32),
+        leaf_centroids=np.vstack([qm_act.leaf_centroids, rng.normal(30.0, 1.0, (M_emp, 4))]),
+        leaf_iso_vars=np.ones(M), leaf_masses=np.r_[qm_act.leaf_masses, np.zeros(M_emp)],
+        C_leaf=C_pad, C2_leaf=C_pad.copy(), kappa_leaf=np.ones((D, M)), gram_leaves=G_pad, q_cand=M,
+    )
+    X0 = np.ones((D, 1))
+    Xt1 = np.r_[np.zeros(6), np.ones(6)][:, None]
+    Xt2 = np.column_stack([[0] * 4 + [1] * 4 + [0] * 4, [0] * 4 + [0] * 4 + [1] * 4]).astype(np.float64)
+
+    # q = 1 check
+    vt_a, ev_a, evec_a, tc_a = compute_heat_trace_weights(qm_act.gram_leaves, qm_act.leaf_masses, qm_act.n_eff_donor, C_leaf=qm_act.C_leaf, donor_counts=qm_act.donor_counts)
+    lo_a = stage1_cauchy_donor_offsets(qm_act.C_leaf, qm_act.donor_counts, qm_act.leaf_masses, vt_a)
+    com_a = Communities(qm_act, X0, Xt1, lo_a, vt_a, ev_a, evec_a, tau_comp=tc_a)
+
+    vt_p, ev_p, evec_p, tc_p = compute_heat_trace_weights(qm_pad.gram_leaves, qm_pad.leaf_masses, qm_pad.n_eff_donor, C_leaf=qm_pad.C_leaf, donor_counts=qm_pad.donor_counts)
+    lo_p = stage1_cauchy_donor_offsets(qm_pad.C_leaf, qm_pad.donor_counts, qm_pad.leaf_masses, vt_p)
+    com_p = Communities(qm_pad, X0, Xt1, lo_p, vt_p, ev_p, evec_p, tau_comp=tc_p)
+
+    ratio_p = np.maximum(np.maximum(com_p.var_obs, com_p.floor / com_p.info) / com_p.expected, 1e-4)[None, :]
+    _, d0_unmasked = smyth_eb_shrink_batch(ratio_p, com_p.df[None, :])
+    sp_p, d0_masked = com_p._eb_moderate_ratio(ratio_p, com_p.df, com_p.V)
+    assert d0_unmasked[0] > 3.0 * d0_masked[0] and d0_masked[0] < 50.0
+    np.testing.assert_allclose(sp_p[0, M_act:M], 1.0)
+
+    vm_a = np.maximum(com_a._eb_moderate_ratio(np.maximum(np.maximum(com_a.var_obs, com_a.floor / com_a.info) / com_a.expected, 1e-4)[None, :], com_a.df, com_a.V)[0][0, :M_act] * com_a.expected[:M_act], com_a.floor[:M_act] / com_a.info[:M_act])
+    vm_p = np.maximum(sp_p[0, :M_act] * com_p.expected[:M_act], com_p.floor[:M_act] / com_p.info[:M_act])
+    np.testing.assert_allclose(vm_p, vm_a, rtol=0.15)
+
+    lbf1, eff1, z1 = com_p.evidence_1dof(None, moderated=True)
+    assert np.all(np.isfinite(lbf1)) and np.all(np.isfinite(z1))
+    assert np.all(lbf1[0, M_act:M] == 0.0) and np.all(eff1[0, M_act:M] == 0.0) and np.all(z1[0, M_act:M] == 0.0)
+    rlbf1, reff1, rz1 = com_p._rank_evidence_1dof()
+    assert np.all(rlbf1[0, M_act:M] == 0.0) and np.all(reff1[0, M_act:M] == 0.0) and np.all(rz1[0, M_act:M] == 0.0)
+
+    # q = 2 omnibus check
+    com_q2 = Communities(qm_pad, X0, Xt2, lo_p, vt_p, ev_p, evec_p, tau_comp=tc_p)
+    lbf2, eff2, z2 = com_q2.evidence_omni(None, moderated=True)
+    assert np.all(np.isfinite(lbf2)) and np.all(np.isfinite(z2))
+    assert np.all(lbf2[0, M_act:M] == 0.0) and np.all(eff2[0, M_act:M] == 0.0) and np.all(z2[0, M_act:M] == 0.0)
+
+    # Edge case: only 1 active leaf + 4 empty leaves (< 2 active nodes)
+    C_one = np.hstack([C_act[:, :1], np.zeros((D, 4))])
+    G_one = np.zeros((5, 5)); G_one[0, 0] = float(C_one[:, 0].sum())
+    qm_one = replace(
+        qm_act,
+        leaf_node_ids=np.arange(5, dtype=np.int32),
+        leaf_centroids=np.vstack([qm_act.leaf_centroids[:1], rng.normal(20.0, 1.0, (4, 4))]),
+        leaf_iso_vars=np.ones(5), leaf_masses=np.array([1.0, 0.0, 0.0, 0.0, 0.0]),
+        C_leaf=C_one, C2_leaf=C_one.copy(), kappa_leaf=np.ones((D, 5)), gram_leaves=G_one, q_cand=5,
+    )
+    vt1, ev1, evec1, tc1 = compute_heat_trace_weights(qm_one.gram_leaves, qm_one.leaf_masses, qm_one.n_eff_donor, C_leaf=qm_one.C_leaf, donor_counts=qm_one.donor_counts)
+    lo1 = stage1_cauchy_donor_offsets(qm_one.C_leaf, qm_one.donor_counts, qm_one.leaf_masses, vt1)
+    com_one = Communities(qm_one, X0, Xt1, lo1, vt1, ev1, evec1, tau_comp=tc1)
+    lbf_o, eff_o, z_o = com_one.evidence_1dof(None, moderated=True)
+    assert np.all(np.isfinite(lbf_o)) and np.all(np.isfinite(z_o))
+    assert np.all(z_o[0, 1:5] == 0.0)
+
+    # Interleaved empty leaves (M_act=5 + M_emp=95 clustered around leaf 0):
+    # pass-through empty-child clones & active-subtree root must be excluded from EB (d0, s0_sq)
+    # while pass-through clones still receive consistent moderated variance matching their active child.
+    M_emp_i = 95
+    M_i = M_act + M_emp_i
+    C_int = np.hstack([C_act, np.zeros((D, M_emp_i))])
+    G_int = np.zeros((M_i, M_i)); G_int[:M_act, :M_act] = G_act
+    qm_int = replace(
+        qm_act,
+        leaf_node_ids=np.arange(M_i, dtype=np.int32),
+        leaf_centroids=np.vstack([qm_act.leaf_centroids, qm_act.leaf_centroids[0:1] + rng.normal(0.0, 0.15, (M_emp_i, 4))]),
+        leaf_iso_vars=np.ones(M_i), leaf_masses=np.r_[qm_act.leaf_masses, np.zeros(M_emp_i)],
+        C_leaf=C_int, C2_leaf=C_int.copy(), kappa_leaf=np.ones((D, M_i)), gram_leaves=G_int, q_cand=M_i,
+    )
+    vt_i, ev_i, evec_i, tc_i = compute_heat_trace_weights(qm_int.gram_leaves, qm_int.leaf_masses, qm_int.n_eff_donor, C_leaf=qm_int.C_leaf, donor_counts=qm_int.donor_counts)
+    lo_i = stage1_cauchy_donor_offsets(qm_int.C_leaf, qm_int.donor_counts, qm_int.leaf_masses, vt_i)
+    com_int = Communities(qm_int, X0, Xt1, lo_i, vt_i, ev_i, evec_i, tau_comp=tc_i)
+    assert int(np.sum(com_int._active_node)) == int(np.sum(com_a._active_node)) == 2 * M_act - 2
+    ratio_a = np.maximum(np.maximum(com_a.var_obs, com_a.floor / com_a.info) / com_a.expected, 1e-4)[None, :]
+    sp_a, d0_a = com_a._eb_moderate_ratio(ratio_a, com_a.df, com_a.V)
+    ratio_i = np.maximum(np.maximum(com_int.var_obs, com_int.floor / com_int.info) / com_int.expected, 1e-4)[None, :]
+    sp_i, d0_i = com_int._eb_moderate_ratio(ratio_i, com_int.df, com_int.V)
+    assert abs(float(d0_i[0]) - float(d0_a[0])) / max(float(d0_a[0]), 1e-6) < 0.15
+    np.testing.assert_allclose(sp_i[0, :M_act], sp_a[0, :M_act], rtol=0.10)
+    # Every pass-through empty-child clone must match its active child's moderated sp_post identically
+    clone_checked = 0
+    for k in range(M_i - 2):
+        v = M_i + k
+        a_n, b_n = int(com_int.merges[k, 0]), int(com_int.merges[k, 1])
+        if (not com_int._empty_node[v]) and (com_int._empty_node[a_n] ^ com_int._empty_node[b_n]):
+            child = b_n if com_int._empty_node[a_n] else a_n
+            np.testing.assert_allclose(sp_i[0, v], sp_i[0, child], rtol=1e-12, atol=1e-12)
+            clone_checked += 1
+    assert clone_checked >= 10
+
+
+def test_f1_published_pca_post_wfr_reference_tree_and_pass2_fixed_manifold():
+    """F1: On SCTransform-style published PCA (radial depth + donor shift), post-WFR fixed tree eliminates
+    ghost empty leaves, preserves null calibration and rare-cell detection, and WFR qm_pass2 works cleanly."""
+    from sklearn.metrics import average_precision_score
+    from fulcrum.quantize import build_quantized_manifold
+    from fulcrum.gauge import compute_heat_trace_weights
+    from fulcrum.wfr import normal_bundle_macro_wfr_pullback
+
+    def make_pub_sct(seed: int, rare_fold: float):
+        rng = np.random.default_rng(seed)
+        D, n_genes, n_types = 12, 160, 5
+        arm = np.r_[np.zeros(6, dtype=int), np.ones(6, dtype=int)]
+        base = rng.gamma(0.5, 1.0, n_genes) + 0.05
+        prof = np.tile(base, (n_types, 1))
+        for k in range(n_types):
+            mk = rng.random(n_genes) < 0.25
+            prof[k, mk] *= np.exp(rng.normal(0.0, 1.35, int(mk.sum())))
+        own = np.exp(rng.normal(0.0, 0.14, (D, n_genes)))
+        base_p = np.array([0.26, 0.25, 0.23, 0.22, 0.04])
+        dl, kl, cl = [], [], []
+        for d in range(D):
+            nd = 180 if arm[d] == 1 else 130
+            lp = np.log(base_p) + rng.normal(0.0, 0.15, n_types)
+            if arm[d] == 1 and rare_fold > 1.0:
+                lp[4] += np.log(rare_fold)
+            pr = np.exp(lp - np.max(lp)); pr /= pr.sum()
+            kd = rng.choice(n_types, size=nd, p=pr)
+            pc = prof[kd] * own[d][None, :]
+            pc /= pc.sum(axis=1, keepdims=True)
+            d_mean = 2700.0 if arm[d] == 1 else 900.0
+            cd = np.maximum(np.exp(rng.normal(np.log(d_mean), 0.25, nd)), 120.0)
+            dl.append(np.full(nd, d, dtype=np.int32)); kl.append(kd.astype(np.int32))
+            cl.append(rng.poisson(pc * cd[:, None]).astype(np.int32))
+        donor, kind, C = np.concatenate(dl), np.concatenate(kl), np.vstack(cl)
+        X = sp.csr_matrix(C)
+        H = np.log1p(C * (1e4 / np.maximum(C.sum(1), 1.0))[:, None]); H -= H.mean(0)
+        hvg = np.argsort(-H.var(0))[:90]
+        Ch = C[:, hvg].astype(np.float64); gs = Ch.sum(0) / max(Ch.sum(), 1.0)
+        mu = Ch.sum(1, keepdims=True) * gs[None, :]
+        Rs = np.clip((Ch - mu) / np.sqrt(np.maximum(mu + mu * mu / 100.0, 1e-12)), -10, 10); Rs -= Rs.mean(0)
+        Us, Ss, _ = np.linalg.svd(Rs, full_matrices=False)
+        Zs = (Us[:, :10] * Ss[:10]).astype(np.float32)
+        Z_pub = Zs + rng.normal(0.0, 0.30 * float(np.std(Zs[:, :4])), (D, 10)).astype(np.float32)[donor]
+        ids = np.array([f"D{d:02d}" for d in donor])
+        meta = pd.DataFrame({"condition": np.where(arm == 1, "case", "ctrl")}, index=[f"D{d:02d}" for d in range(D)])
+        return Z_pub, ids, meta, X, kind
+
+    # 1. Null Pub-SCT cohort: near-zero empty leaves & calibrated null
+    Z_null, ids_n, meta_n, X_n, _ = make_pub_sct(seed=710, rare_fold=1.0)
+    r_null = fl.fit_arrays(Z_null, ids_n, meta_n, design="~ condition", X_expr=X_n, test_intrinsic=True, align="auto", device="cpu", seed=0)
+    empty_frac_n = float(np.mean(r_null.manifold.leaf_masses < 1e-4))
+    assert empty_frac_n < 0.15, f"Expected near-0 empty leaves on Pub-SCT post-WFR tree, got {empty_frac_n:.2f}"
+    assert not r_null.da_sig.any()
+    assert not r_null.state_sig.any()
+
+    # 2. Rare-cell (4% -> ~14%) Pub-SCT cohort: high rare-cell AUPRC & near-zero empty leaves
+    Z_rare, ids_r, meta_r, X_r, kind_r = make_pub_sct(seed=711, rare_fold=3.8)
+    r_rare = fl.fit_arrays(Z_rare, ids_r, meta_r, design="~ condition", X_expr=X_r, test_intrinsic=False, align="auto", device="cpu", seed=0)
+    empty_frac_r = float(np.mean(r_rare.manifold.leaf_masses < 1e-4))
+    assert empty_frac_r < 0.15
+    assert average_precision_score((kind_r == 4).astype(int), r_rare.da_score) >= 0.85
+
+    # 3. Direct WFR qm_pass2 fixed-manifold consistency (matching and deterministic)
+    qm_pre = build_quantized_manifold(Z_null, ids_n, device="cpu")
+    _, ev, evec, tc = compute_heat_trace_weights(qm_pre.gram_leaves, qm_pre.leaf_masses, qm_pre.n_eff_donor, C_leaf=qm_pre.C_leaf, donor_counts=qm_pre.donor_counts)
+    Z_al, b0, d0 = normal_bundle_macro_wfr_pullback(Z_null, qm_pre, ev, evec, tc, device="cpu")
+    qm_post = build_quantized_manifold(Z_al, ids_n, device="cpu")
+    Z_al2a, b2a, d2a = normal_bundle_macro_wfr_pullback(Z_null, qm_pre, ev, evec, tc, device="cpu", qm_pass2=qm_post)
+    Z_al2b, b2b, d2b = normal_bundle_macro_wfr_pullback(Z_null, qm_pre, ev, evec, tc, device="cpu", qm_pass2=qm_post)
+    np.testing.assert_array_equal(Z_al2a, Z_al2b)
+    np.testing.assert_array_equal(b2a, b2b)
+    np.testing.assert_array_equal(d2a, d2b)
+    assert np.all(np.isfinite(Z_al2a)) and np.all(np.isfinite(d2a))
+
+    # 4. Edge cases: align="none" with counts, q=2 omnibus with counts, and 1-leaf qm_pass2
+    r_none = fl.fit_arrays(Z_null, ids_n, meta_n, design="~ condition", X_expr=X_n, test_intrinsic=False, align="none", device="cpu", seed=0)
+    assert not r_none.did_align and np.all(np.isfinite(r_none.da_fdr))
+    meta_q2 = pd.DataFrame({"grp": pd.Categorical(["A"] * 4 + ["B"] * 4 + ["C"] * 4)}, index=meta_n.index)
+    r_q2 = fl.fit_arrays(Z_null, ids_n, meta_q2, design="~ grp", contrast="grp", X_expr=X_n, test_intrinsic=False, align="auto", device="cpu", seed=0)
+    assert r_q2.did_align and np.all(np.isfinite(r_q2.da_fdr)) and float(np.mean(r_q2.manifold.leaf_masses < 1e-4)) < 0.15
+    qm_one_leaf = build_quantized_manifold(np.zeros_like(Z_null), ids_n, device="cpu")
+    assert len(qm_one_leaf.leaf_masses) == 1
+    Z_p1_only, b1_only, d1_only = normal_bundle_macro_wfr_pullback(Z_null, qm_pre, ev, evec, tc, device="cpu", qm_pass2=qm_one_leaf)
+    assert np.all(np.isfinite(Z_p1_only)) and np.all(np.isfinite(b1_only)) and np.all(np.isfinite(d1_only))
+
+
+def test_f4_family_wise_p_multilook_wilson_band():
+    """F4: family_wise_p with looks > 1 stops immediately at 256 draws on clear nulls (zero slowdown),
+    while refining borderline-significant leaves in [alpha/looks, alpha] past looks=1."""
+    import fulcrum.multires as fmr
+
+    class _NullStub:
+        M = 4
+        def doubt(self, W_u=None, **kw):
+            if W_u is None:
+                return np.array([[0.50, 0.60, 0.70, 0.80]])
+            n = len(W_u)
+            return np.full((n, 4), 0.30)  # all draws <= obs -> p = 1.0 (clear null)
+        def draw_wild(self, rng, bs): return np.ones((bs, 1))
+        def draw_peer_pack(self, rng, bs): return None, None
+
+    p1, _, done1, cap1 = fmr.family_wise_p(_NullStub(), np.full(4, 0.25), alpha=0.05, seed=0, looks=1)
+    p4, _, done4, cap4 = fmr.family_wise_p(_NullStub(), np.full(4, 0.25), alpha=0.05, seed=0, looks=4)
+    assert done1 == 256 and done4 == 256 and not cap1 and not cap4
+    np.testing.assert_array_equal(p1, p4)
+
+    # Borderline-significant leaf with true p ≈ 0.008 (below alpha=0.05, so hi <= 0.05 quickly for looks=1,
+    # while hi > alpha/4 = 0.0125 forces looks=4 to refine further!)
+    class _BorderlineStub:
+        M = 4
+        def __init__(self):
+            self.seen = 0
+        def doubt(self, W_u=None, **kw):
+            if W_u is None:
+                return np.array([[0.01, 0.90, 0.90, 0.90]])
+            n = len(W_u)
+            idx = np.arange(self.seen, self.seen + n)
+            self.seen += n
+            # 1 hit every 128 draws -> p ≈ 0.0117 at 256, 0.0097 at 512, 0.0088 at 1024
+            return np.where((idx % 128 == 64)[:, None], 0.005, 0.50)
+        def draw_wild(self, rng, bs): return np.ones((bs, 1))
+        def draw_peer_pack(self, rng, bs): return None, None
+
+    p_def, _, d_def, _ = fmr.family_wise_p(_BorderlineStub(), np.full(4, 0.25), alpha=0.05, seed=0)
+    p_l1, _, d_l1, _ = fmr.family_wise_p(_BorderlineStub(), np.full(4, 0.25), alpha=0.05, seed=0, looks=1)
+    p_l4, _, d_l4, _ = fmr.family_wise_p(_BorderlineStub(), np.full(4, 0.25), alpha=0.05, seed=0, looks=4)
+    assert d_def == d_l1
+    np.testing.assert_array_equal(p_def, p_l1)
+    assert d_l4 > d_l1, f"Expected looks=4 ({d_l4}) to refine further than looks=1 ({d_l1}) on borderline-sig leaf"
+    assert np.all(np.isfinite(p_l4))
+
+
+def test_f1_wfr_qm_pass2_reordered_subset_and_superset_donors():
+    """F1 regression: normal_bundle_macro_wfr_pullback handles qm_pass2 with reversed/unsorted,
+    subsetted, or superset donor_names (including batch_strata) cleanly during active Pass-2 WFR."""
+    from dataclasses import replace
+    from fulcrum.quantize import build_quantized_manifold
+    from fulcrum.gauge import compute_heat_trace_weights
+    from fulcrum.wfr import normal_bundle_macro_wfr_pullback
+
+    rng = np.random.default_rng(2025)
+    D, K, n_per = 10, 6, 120
+    centers = np.array([[0, 0, 0, 0, 0, 0], [5, 0, 0, 0, 0, 0], [0, 5, 0, 0, 0, 0], [5, 5, 0, 0, 0, 0]], dtype=np.float64)
+    Z = np.vstack([
+        centers[rng.integers(0, 4, size=n_per)] + rng.normal(0.0, 0.55, (n_per, K)) + rng.normal(0.0, 0.9, (1, K))
+        for _ in range(D)
+    ]).astype(np.float32)
+    donors = np.repeat([f"D{d:02d}" for d in range(D)], n_per)
+    qm = build_quantized_manifold(Z, donors, device="cpu")
+    _, ev, evec, tau = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
+
+    # Canonical Pass-2 fixed manifold
+    Z0, b0, d0 = normal_bundle_macro_wfr_pullback(Z, qm, ev, evec, tau, device="cpu", qm_pass2=qm)
+    assert float(d0.max()) > 0.1 and np.all(np.isfinite(Z0))
+
+    # 1. Reversed/unsorted qm_pass2.donor_names -> bit-for-bit identical to canonical
+    qm_rev = replace(qm, donor_names=qm.donor_names[::-1].copy())
+    Z1, b1, d1 = normal_bundle_macro_wfr_pullback(Z, qm, ev, evec, tau, device="cpu", qm_pass2=qm_rev)
+    np.testing.assert_array_equal(Z1, Z0)
+    np.testing.assert_array_equal(b1, b0)
+    np.testing.assert_array_equal(d1, d0)
+
+    # 2. Subset qm_pass2 (D=8) vs qm (D=10)
+    mask8 = np.isin(donors, [f"D{d:02d}" for d in range(8)])
+    qm_sub8 = build_quantized_manifold(Z[mask8], donors[mask8], device="cpu")
+    Z2, b2, d2 = normal_bundle_macro_wfr_pullback(Z, qm, ev, evec, tau, device="cpu", qm_pass2=qm_sub8)
+    assert Z2.shape == Z.shape and np.all(np.isfinite(Z2)) and float(d2.max()) > 0.1
+
+    # 3. Superset qm_pass2 (D=10) vs qm (D=8) with batch_strata (len=8)
+    _, ev8, evec8, tau8 = compute_heat_trace_weights(
+        qm_sub8.gram_leaves, qm_sub8.leaf_masses, qm_sub8.n_eff_donor, C_leaf=qm_sub8.C_leaf, donor_counts=qm_sub8.donor_counts
+    )
+    bs8 = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
+    Z3, b3, d3 = normal_bundle_macro_wfr_pullback(Z[mask8], qm_sub8, ev8, evec8, tau8, batch_strata=bs8, device="cpu", qm_pass2=qm)
+    assert Z3.shape == Z[mask8].shape and np.all(np.isfinite(Z3)) and float(d3.max()) > 0.1

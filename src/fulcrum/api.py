@@ -437,13 +437,45 @@ def fit_arrays(
         if counted_state and test_intrinsic:
             test = StateTest(X_expr, qm0.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
     _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm0.donor_names)
+    # Build deterministic equal-depth pre-WFR and post-WFR fixed reference trees ONCE when multi-look thinning/subsampling runs
+    qm_pre_wfr = qm0
+    qm_post_wfr = qm0
+    if fewer is not None:
+        Z_eq_det = getattr(fewer, "expected_Z", None)
+        stays_det = getattr(fewer, "expected_stays", None)
+        if Z_eq_det is not None:
+            if stays_det is not None and not bool(np.all(stays_det)):
+                Z_ref_in = Z_eq_det[stays_det]
+                labels_ref = donor_labels[stays_det]
+            else:
+                Z_ref_in = Z_eq_det
+                labels_ref = donor_labels
+            qm_pre_wfr = build_quantized_manifold(Z_ref_in, labels_ref, device=device)
+        else:
+            Z_ref_in = np.asarray(Z, dtype=np.float32)
+            labels_ref = donor_labels
+            qm_pre_wfr = qm0
+        if align == "auto" and len(qm_pre_wfr.leaf_masses) >= 2 and _n_align_blocks >= 2:
+            _, ev_ref, evec_ref, tc_ref = compute_heat_trace_weights(
+                qm_pre_wfr.gram_leaves, qm_pre_wfr.leaf_masses, qm_pre_wfr.n_eff_donor,
+                C_leaf=qm_pre_wfr.C_leaf, donor_counts=qm_pre_wfr.donor_counts,
+            )
+            Z_eq_aligned, _, _ = normal_bundle_macro_wfr_pullback(
+                Z_ref_in, qm_pre_wfr, ev_ref, evec_ref, tc_ref,
+                batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device,
+            )
+            qm_post_wfr = build_quantized_manifold(Z_eq_aligned, labels_ref, device=device)
+            del Z_eq_aligned
+        else:
+            qm_post_wfr = qm_pre_wfr
+        del Z_eq_det, stays_det, Z_ref_in, labels_ref
     counts, looked = X_expr, []
-    for look in reversed(range(looks)):                              # exchangeable equal-depth looks projected onto the fixed deterministic tree T_0
+    for look in reversed(range(looks)):                              # exchangeable equal-depth looks projected onto deterministic pre-/post-WFR reference trees
         labels, stay, stand = donor_labels, slice(None), slice(None)
         if fewer is not None:
             Z_k, counts, stay, stand = fewer(look)                   # for each cell that goes one that stays stands
             labels = donor_labels[stay]
-            qm = reproject_onto_manifold(Z_k, qm0, qm0.donor_codes[stay], device=device)
+            qm = reproject_onto_manifold(Z_k, qm_pre_wfr, qm0.donor_codes[stay], device=device)
         else:
             Z_k = Z
         v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
@@ -457,11 +489,12 @@ def fit_arrays(
         did_align = False
         if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
             Z_work, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
-                Z_k, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
+                Z_k, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device,
+                qm_pass2=qm_post_wfr if fewer is not None else None,
             )
             did_align = True
             if fewer is not None:
-                qm = reproject_onto_manifold(Z_work, qm0, qm0.donor_codes[stay], device=device)
+                qm = reproject_onto_manifold(Z_work, qm_post_wfr, qm0.donor_codes[stay], device=device)
             else:
                 qm = build_quantized_manifold(Z_work, labels, device=device)
             v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
@@ -486,12 +519,14 @@ def fit_arrays(
             alpha=float(alpha),
             seed=seed,
             device=device,
+            looks=looks,
         )
         weights = np.zeros(len(donor_labels))
         weights[stay] = qm.cell_weights
         qm = replace(qm, cell_leaf_hard=qm.cell_leaf_hard[stand], donor_codes=qm.donor_codes[stand], cell_weights=weights)       # of all cells again
         if look == 0 and fewer is not None:
             fewer = None
+            qm_pre_wfr = qm_post_wfr = None
             if counted_state:
                 X_expr = None
         seen = None if test is None else test.look(counts, qm.cell_leaf_hard, qm, look, stay)

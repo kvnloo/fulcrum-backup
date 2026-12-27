@@ -240,6 +240,7 @@ class Communities:
         self.eigval, self.evec, self.tau_comp = eigvals_L, eigvecs_L, float(tau_comp)
         self.torch_dev = _resolve_torch_device(device) if (device == "cuda" or (device == "auto" and self.M >= 200)) else None
         self._C_leaf_ref = np.asarray(qm.C_leaf, dtype=np.float64)
+        self._node_count = np.sum(CH, axis=0)
         self._setup(fit_null_only_batch(CH, log_offset, X0, X0.shape[1] + self.q_dim, kappa=kap), X0, Xt, sample_blocks)
 
     def _setup(self, fit, X0: np.ndarray, Xt: np.ndarray, sample_blocks: np.ndarray | None) -> None:
@@ -252,6 +253,12 @@ class Communities:
         self.nuisance = np.ascontiguousarray((U_n * keep_n[:, None, :]).transpose(2, 0, 1))
         h_nuis = np.clip(np.sum(self.nuisance ** 2, axis=0), 0.0, 0.999999)
         self.resid = self.off_nuisance((fit.score_resid / np.sqrt(fit.W0)).T[:, None].copy(), slice(None))[:, 0]
+        self._empty_node = self._node_count <= 1e-12
+        self._active_node = (~self._empty_node) & (np.sum(self.resid ** 2, axis=1) > 1e-12)
+        if self.M >= 2 and bool(np.any(self._empty_node[:self.M])):
+            a_i, b_i = self.merges[:-1, 0], self.merges[:-1, 1]
+            tot_c = float(np.sum(self._node_count[:self.M]))
+            self._active_node[self.M:] &= (~self._empty_node[a_i]) & (~self._empty_node[b_i]) & (self._node_count[self.M:] < tot_c * (1.0 - 1e-12))
 
         self.has_blocks = sample_blocks is not None
         self.block = np.arange(D, dtype=np.int64) if sample_blocks is None else np.unique(np.asarray(sample_blocks), return_inverse=True)[1]
@@ -276,13 +283,15 @@ class Communities:
         self.dim = float(max((self.n_blk if (self.has_blocks and not self.within_blk) else D) - X0.shape[1] - self.q_dim, 1))
         inv_x0 = np.einsum("vrp,vr,vrq->vpq", Vt_n, np.where(keep_n, 1.0 / np.maximum(sv_n, 1e-150) ** 2, 0.0), Vt_n)
         s2 = np.maximum(fit.sigma2_0, 0.0)
+        act_leaf = ~self._empty_node[:self.M]
+        s2_med = float(np.median(s2[:self.M][act_leaf])) if np.any(act_leaf) else float(np.median(s2[:self.M]))
         self._sw = sw
 
         if self.q_dim == 1:
             x = Xt[:, 0]
             self.contrast = self.off_nuisance((x[None, :] * sw)[:, None].copy(), slice(None))[:, 0]
             self.info = np.maximum(np.sum(self.contrast ** 2, axis=1), 1e-12)
-            self.expected = np.maximum(np.sum(self.contrast ** 2 * (1.0 + sw ** 2 * (np.median(s2[:self.M]) - s2)[:, None]), axis=1) / self.info ** 2, 1e-12)
+            self.expected = np.maximum(np.sum(self.contrast ** 2 * (1.0 + sw ** 2 * (s2_med - s2)[:, None]), axis=1) / self.info ** 2, 1e-12)
             lev, df_bm = _block_contrast_leverage_1dof(
                 self.Z_blk, fit.W0, (self.contrast / sw).T[None], X0, inv_x0, self.info[None],
                 (self.contrast ** 2 / self.info[:, None] @ self.Z_blk.T).T[None], return_bm=True, df_cap=self.dim,
@@ -375,7 +384,7 @@ class Communities:
             else:
                 h_unit = np.clip(h_c / max(self.r_q, 1), 0.0, 0.999)
                 self.df = np.clip((np.sum(1.0 - h_unit, axis=1) ** 2) / np.maximum(np.sum((1.0 - h_unit) ** 2, axis=1), 1e-12), 1.0, self.dim)
-            self.expected = np.maximum(np.sum(h_c * (1.0 + sw ** 2 * (np.median(s2[:self.M]) - s2)[:, None]), axis=1) / max(self.r_q, 1), 1e-12)
+            self.expected = np.maximum(np.sum(h_c * (1.0 + sw ** 2 * (s2_med - s2)[:, None]), axis=1) / max(self.r_q, 1), 1e-12)
 
             u_obs = np.einsum("vdq,vd->vq", Q_v, self.resid)
             r_alt = self.resid - np.einsum("vdq,vq->vd", Q_v, u_obs)
@@ -541,6 +550,46 @@ class Communities:
             var_out[s0:s1] = torch.sum((noise * noise) * g["spread"][s0:s1, None, :], dim=2) / (info * info)
         return beta_out.T.cpu().numpy(), var_out.T.cpu().numpy()
 
+    def _eb_moderate_ratio(self, ratio: np.ndarray, df_k: np.ndarray, K_v: int) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized Smyth EB variance-ratio moderation excluding empty/zero-residual nodes, pass-through
+        empty-child clones, and active-subtree root from (d0, s0_sq) estimation while applying the learned
+        prior consistently to non-empty clone nodes."""
+        act = self._active_node[:K_v]
+        n_act = int(np.sum(act))
+        if n_act == K_v:
+            if K_v >= 3:
+                return smyth_eb_shrink_batch(ratio, np.broadcast_to(df_k[None, :], ratio.shape))
+            return ratio.copy(), np.zeros(ratio.shape[0], dtype=np.float64)
+        sp_post = np.ones_like(ratio)
+        non_empty_other = (~self._empty_node[:K_v]) & (~act)
+        if n_act >= 3:
+            ratio_act = ratio[:, act]
+            df_act = np.broadcast_to(df_k[None, act], (ratio.shape[0], n_act))
+            sp_act, d0_b = smyth_eb_shrink_batch(ratio_act, df_act)
+            sp_post[:, act] = sp_act
+            if bool(np.any(non_empty_other)):
+                df0 = np.maximum(df_act[:, 0], 1.0)
+                s02_b = np.where(
+                    d0_b >= 1e5,
+                    sp_act[:, 0],
+                    np.where(d0_b > 1e-12, ((d0_b + df0) * sp_act[:, 0] - df0 * ratio_act[:, 0]) / np.maximum(d0_b, 1e-12), 1.0),
+                )
+                s02_b = np.maximum(s02_b, 1e-4)
+                df_cl = np.maximum(df_k[None, non_empty_other], 1.0)
+                sp_cl = np.where(
+                    (d0_b >= 1e5)[:, None],
+                    s02_b[:, None],
+                    (d0_b[:, None] * s02_b[:, None] + df_cl * ratio[:, non_empty_other]) / (d0_b[:, None] + df_cl),
+                )
+                sp_post[:, non_empty_other] = sp_cl
+        else:
+            d0_b = np.zeros(ratio.shape[0], dtype=np.float64)
+            if n_act > 0:
+                sp_post[:, act] = ratio[:, act]
+            if bool(np.any(non_empty_other)):
+                sp_post[:, non_empty_other] = ratio[:, non_empty_other]
+        return sp_post, d0_b
+
     def evidence_1dof(self, W_u: np.ndarray | None = None, moderated: bool = True, leaves_only: bool = False, W2_u: np.ndarray | None = None, peer_picks: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         K_v = self.M if leaves_only else self.V
         if W_u is None:
@@ -558,7 +607,7 @@ class Communities:
         v_f = np.maximum(var, fl_k / inf_k)
         if moderated:
             ratio = np.maximum(v_f / exp_k[None, :], 1e-4)
-            sp_post, d0_b = smyth_eb_shrink_batch(ratio, np.broadcast_to(df_k[None, :], ratio.shape))
+            sp_post, d0_b = self._eb_moderate_ratio(ratio, df_k, K_v)
             vm = np.maximum(sp_post * exp_k[None, :], fl_k / inf_k)
             dfm = np.minimum(d0_b, 1e4)[:, None] + df_k[None, :]
         else:
@@ -567,15 +616,28 @@ class Communities:
         bc = beta + _cauchy_mode_batch(beta[:, :self.M], np.maximum(se[:, :self.M], 1e-8), self.reference_weight)[:, None]
         t2, rr = (bc ** 2) / vm, 1.0 / (1.0 + LOG_EFFECT_VAR / vm)
         lbf = 0.5 * np.log(rr) + 0.5 * (dfm + 1.0) * (np.log1p(t2 / dfm) - np.log1p(t2 * rr / dfm))
+        empty = self._empty_node[:K_v]
+        has_empty = bool(np.any(empty))
         if (not leaves_only) and self.M >= 2:
             a_i, b_i = self.merges[:-1, 0], self.merges[:-1, 1]
             delta = bc[:, a_i] - bc[:, b_i]
             v_diff = vm[:, a_i] + vm[:, b_i]
             df_d = (v_diff ** 2) / np.maximum((vm[:, a_i] ** 2) / dfm[:, a_i] + (vm[:, b_i] ** 2) / dfm[:, b_i], 1e-12)
             pen = 0.5 * (df_d + 1.0) * np.log1p((delta ** 2) / (df_d * v_diff))
+            if has_empty:
+                pen = np.where((empty[a_i] | empty[b_i])[None, :], 0.0, pen)
             lbf = lbf.copy()
             lbf[:, self.M:] = lbf[:, self.M:] - pen
-        return lbf, bc * LOG_EFFECT_VAR / (LOG_EFFECT_VAR + vm), bc / se
+        eff = bc * LOG_EFFECT_VAR / (LOG_EFFECT_VAR + vm)
+        z_stat = bc / se
+        if has_empty:
+            lbf = lbf.copy()
+            eff = eff.copy()
+            z_stat = z_stat.copy()
+            lbf[:, empty] = 0.0
+            eff[:, empty] = 0.0
+            z_stat[:, empty] = 0.0
+        return lbf, eff, z_stat
 
     def _stats_omni_chunk(
         self,
@@ -638,10 +700,13 @@ class Communities:
             tr_wh = np.concatenate([p[2] for p in parts], axis=1)
         if moderated:
             ratio = np.maximum(tr_wh / exp_k[None, :], 1e-4)
-            sp_post, d0_b = smyth_eb_shrink_batch(ratio, np.broadcast_to(df_k[None, :], ratio.shape))
+            sp_post, d0_b = self._eb_moderate_ratio(ratio, df_k, K_v)
             d0_c = np.minimum(d0_b, 1e4)[:, None]
             df_c = df_k[None, :]
+            non_empty = ~self._empty_node[:K_v]
             s0_sq = np.where(d0_c > 1e-12, np.maximum(((df_c + d0_c) * sp_post - df_c * ratio) / np.maximum(d0_c, 1e-12), 1e-4), ratio)
+            if not bool(np.all(non_empty)):
+                s0_sq = np.where(non_empty[None, :], s0_sq, 1.0)
             prior_cov = (s0_sq * exp_k[None, :])[:, :, None, None] * iinv_k[None, :, :, :]
             cov_eb = (df_c[:, :, None, None] * cov_can + d0_c[:, :, None, None] * prior_cov) / (df_c + d0_c)[:, :, None, None]
             tr_post = np.maximum(sp_post * exp_k[None, :], fl_k[None, :])
@@ -663,7 +728,16 @@ class Communities:
         rr = 1.0 / (1.0 + (LOG_EFFECT_VAR * tri_k[None, :]) / np.maximum(tr_post, 1e-12))
         lbf = 0.5 * self.r_q * np.log(rr) + 0.5 * (dfm + self.r_q) * (np.log1p(qF / dfm) - np.log1p(qF * rr / dfm))
         eff_norm = np.linalg.norm(beta_adj, axis=2) * (1.0 - rr)
-        return lbf, eff_norm, np.sqrt(qF)
+        z_stat = np.sqrt(qF)
+        empty = self._empty_node[:K_v]
+        if bool(np.any(empty)):
+            lbf = lbf.copy()
+            eff_norm = eff_norm.copy()
+            z_stat = z_stat.copy()
+            lbf[:, empty] = 0.0
+            eff_norm[:, empty] = 0.0
+            z_stat[:, empty] = 0.0
+        return lbf, eff_norm, z_stat
 
     def doubt(self, W_u: np.ndarray | None = None, W2_u: np.ndarray | None = None, peer_picks: np.ndarray | None = None) -> np.ndarray:
         """Multi-resolution P(unchanged) for FWER calls (Student-t split-consistency penalty for q = 1)."""
@@ -687,7 +761,7 @@ class Communities:
         fl_k, inf_k, exp_k, df_k = self.floor[:K_v], self.info[:K_v], self.expected[:K_v], self.df[:K_v]
         v_f = np.maximum(var, fl_k / inf_k)
         ratio = np.maximum(v_f / exp_k[None, :], 1e-4)
-        sp_post, d0_b = smyth_eb_shrink_batch(ratio, np.broadcast_to(df_k[None, :], ratio.shape))
+        sp_post, d0_b = self._eb_moderate_ratio(ratio, df_k, K_v)
         vm = np.maximum(sp_post * exp_k[None, :], fl_k / inf_k)
         dfm = np.minimum(d0_b, 1e4)[:, None] + df_k[None, :]
         se = np.sqrt(vm)
@@ -704,15 +778,27 @@ class Communities:
         wt = np.exp(lstack - mx)
         lbf = mx[0] + np.log(np.mean(wt, axis=0))
         eff = np.sum((wt / np.maximum(np.sum(wt, axis=0, keepdims=True), 1e-300)) * estack, axis=0)
+        empty = self._empty_node[:K_v]
+        has_empty = bool(np.any(empty))
         if self.M >= 2:
             a_i, b_i = self.merges[:-1, 0], self.merges[:-1, 1]
             delta = bc[:, a_i] - bc[:, b_i]
             v_diff = vm[:, a_i] + vm[:, b_i]
             df_d = (v_diff ** 2) / np.maximum((vm[:, a_i] ** 2) / dfm[:, a_i] + (vm[:, b_i] ** 2) / dfm[:, b_i], 1e-12)
             pen = 0.5 * (df_d + 1.0) * np.log1p((delta ** 2) / (df_d * v_diff))
+            if has_empty:
+                pen = np.where((empty[a_i] | empty[b_i])[None, :], 0.0, pen)
             lbf = lbf.copy()
             lbf[:, self.M:] = lbf[:, self.M:] - pen
-        return lbf, eff, bc / se
+        z_stat = bc / se
+        if has_empty:
+            lbf = lbf.copy()
+            eff = eff.copy()
+            z_stat = z_stat.copy()
+            lbf[:, empty] = 0.0
+            eff[:, empty] = 0.0
+            z_stat[:, empty] = 0.0
+        return lbf, eff, z_stat
 
     def rank(self) -> tuple[np.ndarray, np.ndarray]:
         if self.q_dim == 1:
@@ -736,6 +822,7 @@ def family_wise_p(
     seed: int,
     p_min_att: float = 0.0,
     n_draws: int | None = None,
+    looks: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, int, bool]:
     """Adaptive sequential Wilson-stopped (or fixed n_draws) family-wise p-value over Webb-6 Wild Cluster Bootstrap draws."""
     observed = com.doubt()[0]
@@ -755,6 +842,7 @@ def family_wise_p(
         p = np.maximum((1.0 + hits) / (1.0 + done), p_min_att)
         return p, observed, done, False
     want = _initial_batch_size(alpha)
+    lo_band = alpha / float(looks) if looks > 1 else alpha
     while True:
         for k in range(0, want, TOGETHER):
             bs = min(TOGETHER, want - k)
@@ -765,7 +853,7 @@ def family_wise_p(
         done += want
         p = np.maximum((1.0 + hits) / (1.0 + done), p_min_att)
         lo, hi = _wilson_score_interval(p, np.full(com.M, float(done)), float(norm.isf(0.5 * 0.01 * 6.0 / (math.pi * stage) ** 2)))
-        crossing = (lo <= alpha) & (hi > alpha)
+        crossing = (lo <= alpha) & (hi > lo_band)
         if masses[crossing].sum() <= 0.05 * alpha * masses.sum() or math.sqrt(alpha * (1.0 - alpha) / done) <= 0.05 * alpha:
             return p, observed, done, False
         want = min(done, 32768 - done)
@@ -790,6 +878,7 @@ def multiresolution_inference(
     alpha: float = 0.05,
     seed: int = 0,
     device: str = "cpu",
+    looks: int = 1,
 ) -> dict:
     """Unified multi-resolution DA ranking and family-wise calls for arbitrary q >= 1 contrasts."""
     M = np.asarray(qm.gram_leaves).shape[0]
@@ -823,7 +912,7 @@ def multiresolution_inference(
 
     com = Communities(qm, X0, Xt_s, log_offset, v_tilde, eigvals_L, eigvecs_L, tau_comp=tau_comp, strata=strata, sample_blocks=sample_blocks, device=device)
     effect, size = com.rank()
-    p, obs_doubt, n_used, capped = family_wise_p(com, np.asarray(qm.leaf_masses, dtype=np.float64), alpha, seed, p_min_att=p_min_att, n_draws=n_draws)
+    p, obs_doubt, n_used, capped = family_wise_p(com, np.asarray(qm.leaf_masses, dtype=np.float64), alpha, seed, p_min_att=p_min_att, n_draws=n_draws, looks=looks)
     beta_raw = (com.beta_obs[:M] / span) if q_dim == 1 else np.zeros(M, dtype=np.float64)
     se_raw = (np.sqrt(com.var_obs[:M]) / span) if q_dim == 1 else np.zeros(M, dtype=np.float64)
     return {

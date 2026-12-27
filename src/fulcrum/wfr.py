@@ -1,11 +1,12 @@
 """Two-Pass Pairwise Wasserstein Frechet Barycenter WFR Pullback with Exact Trace James-Stein Shrinkage (CPU/CUDA)."""
 from __future__ import annotations
+from dataclasses import replace as _dc_replace
 import math
 import os
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
-from .quantize import QuantizedManifold, build_quantized_manifold, _resolve_torch_device, worker_pool
+from .quantize import QuantizedManifold, build_quantized_manifold, reproject_onto_manifold, _resolve_torch_device, worker_pool
 from .gauge import compute_heat_trace_weights
 
 # Honest runtime/memory scaling switch for very large donor cohorts (D > 512):
@@ -529,6 +530,7 @@ def normal_bundle_macro_wfr_pullback(
     batch_strata: np.ndarray | None = None,
     sample_blocks: np.ndarray | None = None,
     device: str = "auto",
+    qm_pass2: QuantizedManifold | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Two-Pass Exact Pairwise Wasserstein Frechet Barycenter WFR Pullback:
@@ -538,6 +540,8 @@ def normal_bundle_macro_wfr_pullback(
       - Applies match-normalized positive-part James-Stein shrinkage for centroid displacement and
         O(K)-invariant isotropic radial log-scale across two refinement passes, returning cumulative
         two-pass displacement ||Z_aligned - Z||_2 and max(birth_pass1, birth_pass2).
+      - When qm_pass2 is provided, Pass 2 reprojects Z_p1 onto the fixed post-WFR manifold qm_pass2
+        instead of rebuilding a fresh unconstrained tree, eliminating per-look Pass-2 split jitter.
     """
     Z32 = np.asarray(Z, dtype=np.float32)
     Z_p1, birth1, ndisp1, did1 = _pairwise_frechet_one_pass(
@@ -545,7 +549,11 @@ def normal_bundle_macro_wfr_pullback(
     )
     if not did1:
         return Z_p1, birth1, ndisp1
-    qm2 = build_quantized_manifold(Z_p1, qm.donor_names[qm.donor_codes], device=device)
+    if qm_pass2 is None:
+        qm2 = build_quantized_manifold(Z_p1, qm.donor_names[qm.donor_codes], device=device)
+    else:
+        qm_tpl = qm_pass2 if np.array_equal(qm.donor_names, qm_pass2.donor_names) else _dc_replace(qm_pass2, donor_names=qm.donor_names)
+        qm2 = reproject_onto_manifold(Z_p1, qm_tpl, qm.donor_codes, device=device)
     _, eigvals_L2, eigvecs_L2, tau_comp2 = compute_heat_trace_weights(
         qm2.gram_leaves, qm2.leaf_masses, qm2.n_eff_donor, C_leaf=qm2.C_leaf, donor_counts=qm2.donor_counts
     )

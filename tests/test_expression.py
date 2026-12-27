@@ -658,10 +658,10 @@ def test_freedman_lane_continuous_nuisance_and_gene_ref_budget():
     V_exp = V_exp[tbl.good] / np.linalg.norm(V_exp[tbl.good], axis=1, keepdims=True)
     np.testing.assert_allclose(tbl.V, V_exp.astype(np.float32), atol=1e-6)
 
-    # Full gene reference budget when looks=4
+    # Full per-look reference budget when looks=4 (F4: no /looks dilution)
     r_full = ex.References(x, np.zeros(D), 0.05, np.random.default_rng(0), looks=1)
     r_look = ex.References(x, np.zeros(D), 0.05, np.random.default_rng(0), looks=4)
-    assert len(r_full.numbers) >= 3 * len(r_look.numbers)
+    assert len(r_look.numbers) == len(r_full.numbers) == 475
 
 
 def test_in_rows_unsorted_int32_does_not_mutate_caller():
@@ -679,3 +679,28 @@ def test_in_rows_unsorted_int32_does_not_mutate_caller():
     assert out.has_sorted_indices
     assert not X.has_sorted_indices
     np.testing.assert_array_equal(X.indices, orig_indices)
+
+
+def test_f4_references_full_budget_and_looks_signature_compat():
+    """F4: References allocates full 25*(1-alpha)/alpha permutations per look (no /looks dilution)
+    while retaining the looks parameter for backward compatibility."""
+    D = 20
+    x = np.r_[np.zeros(D // 2), np.ones(D // 2)]
+    stratum = np.zeros(D, dtype=np.int64)
+    for alpha, want in ((0.05, 475), (0.10, 225)):
+        r1 = ex.References(x, stratum, alpha, np.random.default_rng(0), 1)
+        r4 = ex.References(x, stratum, alpha, np.random.default_rng(0), looks=4)
+        r8 = ex.References(x, stratum, alpha, np.random.default_rng(0), 8)
+        assert len(r1.numbers) == want
+        assert len(r4.numbers) == want
+        assert len(r8.numbers) == want
+        np.testing.assert_array_equal(r1.numbers, r4.numbers)
+
+    rng = np.random.default_rng(42)
+    X_cnt = sp.csr_matrix(rng.poisson(3, size=(D * 10, 20)).astype(np.int32))
+    donor = np.repeat(np.arange(D), 10)
+    X_des = np.column_stack([np.ones(D), x])
+    st = ex.StateTest(X_cnt, donor, X_des, target=1, alpha=0.05, seed=0, looks=4)
+    assert len(st.references) == 4
+    assert all(len(ref.numbers) == 475 for ref in st.references)
+

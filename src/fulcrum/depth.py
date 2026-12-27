@@ -31,6 +31,12 @@ ROUNDS = 30                      # at most, to find how much is left out, or how
 SHALLOW = 1.0                    # percentile of the depths of the cells at which it is asked of what kind they are
 _COMPACT_LOOKS: ContextVar[bool] = ContextVar("_COMPACT_LOOKS", default=False)
 
+_BINOM_SMALL = np.zeros((9, 9), dtype=np.float64)
+for _n in range(9):
+    _BINOM_SMALL[_n, 0] = 1.0
+    for _k in range(1, _n + 1):
+        _BINOM_SMALL[_n, _k] = _BINOM_SMALL[_n - 1, _k - 1] + _BINOM_SMALL[_n - 1, _k]
+
 
 def _row_chunks(X, max_nnz: int = 2 ** 20):
     """Yield (i, j) row slices whose nonzeros stay within max_nnz (always advancing >= 1 row)."""
@@ -90,6 +96,242 @@ def wealth(X) -> np.ndarray:
             out[0, i:j][some] = np.add.reduceat(dat, starts, dtype=np.float64)
             out[1, i:j][some] = np.add.reduceat((dat > 0).astype(np.int32), starts, dtype=np.float64)
     return out
+
+
+def _det_prob(x: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """Exact binomial detection probability P(Bin(x, p) > 0) = 1 - (1 - p)^x for x > 0, 0 elsewhere."""
+    pos = x > 0.0
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        p_cl = np.minimum(p, 1.0 - 1e-16)
+        return np.where(~pos | (p <= 0.0), 0.0, np.where(p >= 1.0, 1.0, -np.expm1(x * np.log1p(-p_cl))))
+
+
+def _row_subblocks(indptr: np.ndarray, i: int, j: int, max_nnz: int) -> list[tuple[int, int]]:
+    """Partition CSR row range [i, j) into contiguous row sub-blocks of at most max_nnz stored entries
+    (always advancing by at least 1 row so single ultra-dense rows still make progress)."""
+    out: list[tuple[int, int]] = []
+    cur = i
+    while cur < j:
+        target = int(indptr[cur]) + max_nnz
+        nxt = int(np.searchsorted(indptr[cur:j + 1], target, side="right")) - 1 + cur
+        if nxt <= cur:
+            nxt = cur + 1
+        elif nxt > j:
+            nxt = j
+        out.append((cur, nxt))
+        cur = nxt
+    return out
+
+
+def expected_wealth(X, share: np.ndarray | float, threads: int = 1) -> np.ndarray:
+    """Exact analytical expected UMI counts and detected genes per cell under Binomial(x, share) thinning.
+    Supports CompactCSR, CSR, CSC, other sparse matrices, and dense NumPy arrays in memory-bounded chunks."""
+    N = int(X.shape[0])
+    if N == 0 or int(X.shape[1]) == 0:
+        return np.zeros((2, N), dtype=np.float64)
+    sh = np.clip(np.broadcast_to(np.asarray(share, dtype=np.float64), (N,)), 0.0, 1.0)
+    exp_tot = np.zeros(N, dtype=np.float64)
+    exp_genes = np.zeros(N, dtype=np.float64)
+    sub_cap = LEAST // 8
+
+    is_compact = isinstance(X, CompactCSR)
+    if is_compact or sp.issparse(X):
+        if not is_compact and sp.isspmatrix_csc(X):
+            if X.nnz == 0:
+                return np.stack([exp_tot, exp_genes])
+            for c0, c1 in _row_subblocks(X.indptr, 0, X.shape[1], sub_cap):
+                a, b = int(X.indptr[c0]), int(X.indptr[c1])
+                if b <= a:
+                    continue
+                rows = X.indices[a:b]
+                x = X.data[a:b].astype(np.float64)
+                p = sh[rows]
+                pos = x > 0.0
+                exp_tot += np.bincount(rows, weights=np.where(pos, p * x, 0.0), minlength=N)
+                exp_genes += np.bincount(rows, weights=_det_prob(x, p), minlength=N)
+            return np.stack([exp_tot, exp_genes])
+        if not is_compact and not sp.isspmatrix_csr(X):
+            X = X.tocsr()
+        if X.nnz == 0:
+            return np.stack([exp_tot, exp_genes])
+
+        def one_block(rng_ij: tuple[int, int]) -> None:
+            r0, r1 = rng_ij
+            if is_compact:
+                sub = X.slice_csr(r0, r1)
+                loc_ind, dat = sub.indptr, sub.data
+            else:
+                a, b = int(X.indptr[r0]), int(X.indptr[r1])
+                loc_ind = X.indptr[r0:r1 + 1] - a
+                dat = X.data[a:b]
+            if len(dat) == 0:
+                return
+            nn = np.diff(loc_ind)
+            some = nn > 0
+            if not some.any():
+                return
+            x = dat.astype(np.float64)
+            starts = loc_ind[:-1][some]
+            pos = x > 0.0
+            row_tot = np.add.reduceat(np.where(pos, x, 0.0), starts, dtype=np.float64)
+            exp_tot[r0:r1][some] = sh[r0:r1][some] * row_tot
+            p = np.repeat(sh[r0:r1], nn)
+            exp_genes[r0:r1][some] = np.add.reduceat(_det_prob(x, p), starts, dtype=np.float64)
+
+        if threads > 1 and X.nnz > sub_cap:
+            with worker_pool(threads) as pool:
+                for _ in bounded_map(pool, threads, one_block, _row_chunks(X, max_nnz=sub_cap)):
+                    pass
+        else:
+            for rng_ij in _row_chunks(X, max_nnz=sub_cap):
+                one_block(rng_ij)
+        return np.stack([exp_tot, exp_genes])
+
+    arr = np.asarray(X)
+    row_step = max(1, min(TOGETHER, sub_cap // max(X.shape[1], 1)))
+    for i in range(0, N, row_step):
+        j = min(i + row_step, N)
+        x = np.asarray(arr[i:j], dtype=np.float64)
+        p = sh[i:j, None]
+        pos = x > 0.0
+        exp_tot[i:j] = sh[i:j] * np.sum(np.where(pos, x, 0.0), axis=1)
+        exp_genes[i:j] = np.sum(_det_prob(x, np.broadcast_to(p, x.shape)), axis=1)
+    return np.stack([exp_tot, exp_genes])
+
+
+def _expected_binomial_log1p_moments(
+    x: np.ndarray,
+    p: np.ndarray,
+    s: np.ndarray,
+    need_moments: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Exact binomial expectation of log1p(s * X') for X' ~ Bin(x, p) with x > 0, 0 <= p < 1.
+    Uses exact closed-form binomial sums for small integer counts (x <= 8) and mirrored exact binomial
+    recurrence on r = min(p, 1 - p) whenever x * r <= MANY / 2 (provably underflow-free for all p in (0, 1)),
+    switching smoothly to 4th-order Taylor (eh, var) + 3-point Gauss-Hermite (ex_dn, ex_dn2) when x * r > MANY / 2.
+    When need_moments=True, also returns E[log1p(s * X')^2], E[X' * delta(X')], and E[X' * delta(X')^2]
+    where delta(k) = log1p(s / (1 + s * (k - 1)))."""
+    eh = np.zeros_like(x)
+    eh2 = np.zeros_like(x) if need_moments else None
+    ex_dn = np.zeros_like(x) if need_moments else None
+    ex_dn2 = np.zeros_like(x) if need_moments else None
+    pos_p = p > 0.0
+    if not np.any(pos_p):
+        return eh, eh2, ex_dn, ex_dn2
+
+    last = lambda k_val, add: np.log1p(add / (1.0 + add * (k_val - 1.0)))
+    p1, x1, s1 = p[pos_p], x[pos_p], s[pos_p]
+    r1 = np.minimum(p1, 1.0 - p1)
+    is_int = x1 == np.floor(x1)
+    small = is_int & (x1 <= 8.0)
+    mid = is_int & (x1 > 8.0) & (x1 * r1 <= MANY / 2)
+    large = ~(small | mid)
+
+    o_eh = np.zeros_like(x1)
+    o_eh2 = np.zeros_like(x1) if need_moments else None
+    o_xdn = np.zeros_like(x1) if need_moments else None
+    o_xdn2 = np.zeros_like(x1) if need_moments else None
+
+    if np.any(small):
+        ps, xs, ss = p1[small], np.rint(x1[small]).astype(np.int64), s1[small]
+        ev = np.zeros_like(ps)
+        if need_moments:
+            ev2, ed1, ed2 = np.zeros_like(ps), np.zeros_like(ps), np.zeros_like(ps)
+        for k in range(1, int(xs.max()) + 1):
+            mk = xs >= k
+            xm, pm, sm = xs[mk], ps[mk], ss[mk]
+            prob = _BINOM_SMALL[xm, k] * (pm ** k) * ((1.0 - pm) ** (xm - k))
+            lv = np.log1p(sm * k)
+            ev[mk] += prob * lv
+            if need_moments:
+                dl = last(float(k), sm)
+                ev2[mk] += prob * lv * lv
+                ed1[mk] += prob * k * dl
+                ed2[mk] += prob * k * dl * dl
+        o_eh[small] = ev
+        if need_moments:
+            o_eh2[small], o_xdn[small], o_xdn2[small] = ev2, ed1, ed2
+
+    if np.any(mid):
+        pm, xm, sm = p1[mid], x1[mid], s1[mid]
+        most = pm > 0.5
+        rm = np.where(most, 1.0 - pm, pm)
+        ev = np.zeros_like(pm)
+        if need_moments:
+            ev2, ed1, ed2 = np.zeros_like(pm), np.zeros_like(pm), np.zeros_like(pm)
+        # Guaranteed rm <= 0.5 and xm * rm <= MANY / 2 = 32, so (1 - rm)^xm >= 5.4e-20 (underflow-free)
+        term = np.exp(xm * np.log1p(-rm))
+        # m = 0 corresponds to k = 0 (contributes 0) when ~most, and k = xm when most
+        if np.any(most):
+            k0 = xm[most]
+            s0 = sm[most]
+            t0 = term[most]
+            lv0 = np.log1p(s0 * k0)
+            ev[most] = t0 * lv0
+            if need_moments:
+                dl0 = last(k0, s0)
+                ev2[most] = t0 * lv0 * lv0
+                ed1[most] = t0 * k0 * dl0
+                ed2[most] = t0 * k0 * dl0 * dl0
+        ratio = rm / (1.0 - rm)
+        m = 0
+        act = np.arange(len(pm))
+        max_steps = 2 * MANY
+        while len(act) > 0 and m < max_steps:
+            m += 1
+            go = (xm[act] >= m) & ((m <= xm[act] * rm[act] + 1.0) | (term[act] > 1e-13))
+            if not np.any(go):
+                break
+            act = act[go]
+            term[act] *= (xm[act] - m + 1.0) / m * ratio[act]
+            kv = np.where(most[act], xm[act] - m, float(m))
+            pos_k = kv > 0.0
+            if not np.any(pos_k):
+                continue
+            ak = act[pos_k]
+            ka = kv[pos_k]
+            sa_k = sm[ak]
+            ta_k = term[ak]
+            lv = np.log1p(sa_k * ka)
+            ev[ak] += ta_k * lv
+            if need_moments:
+                dl = last(ka, sa_k)
+                ev2[ak] += ta_k * lv * lv
+                ed1[ak] += ta_k * ka * dl
+                ed2[ak] += ta_k * ka * dl * dl
+        o_eh[mid] = ev
+        if need_moments:
+            o_eh2[mid], o_xdn[mid], o_xdn2[mid] = ev2, ed1, ed2
+
+    if np.any(large):
+        pl, xl, sl = p1[large], x1[large], s1[large]
+        ql = 1.0 - pl
+        mu = xl * pl
+        vr = mu * ql
+        smu = sl * mu
+        u = sl / (1.0 + smu)
+        u2 = u * u
+        u3 = u2 * u
+        u4 = u2 * u2
+        k3 = vr * (1.0 - 2.0 * pl)
+        m4 = 3.0 * vr * vr + vr * (1.0 - 6.0 * pl * ql)
+        ev = np.maximum(np.log1p(smu) - 0.5 * vr * u2 + (1.0 / 3.0) * k3 * u3 - 0.25 * m4 * u4, 0.0)
+        o_eh[large] = ev
+        if need_moments:
+            var_f = np.maximum(vr * u2 - k3 * u3 + (2.5 * vr * vr + (11.0 / 12.0) * vr * (1.0 - 6.0 * pl * ql)) * u4, 0.0)
+            o_eh2[large] = ev * ev + var_f
+            rad = np.sqrt(3.0 * vr)
+            y0 = np.maximum(mu, 1.0)
+            ym = np.maximum(mu - rad, 1.0)
+            yp = np.maximum(mu + rad, 1.0)
+            d0, dm, dp_v = last(y0, sl), last(ym, sl), last(yp, sl)
+            o_xdn[large] = (4.0 * y0 * d0 + ym * dm + yp * dp_v) / 6.0
+            o_xdn2[large] = (4.0 * y0 * d0 * d0 + ym * dm * dm + yp * dp_v * dp_v) / 6.0
+
+    eh[pos_p] = o_eh
+    if need_moments:
+        eh2[pos_p], ex_dn[pos_p], ex_dn2[pos_p] = o_eh2, o_xdn, o_xdn2
+    return eh, eh2, ex_dn, ex_dn2
 
 
 def mixed(z: np.ndarray) -> np.ndarray:
@@ -267,6 +509,67 @@ def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: 
     n = np.bincount(donor.astype(np.int64) * M + kind, minlength=D * M).reshape(D, M).astype(np.float64)
     share = n / np.maximum(n.sum(axis=0), 1.0)
     a = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, np.bincount(donor, y, D) - share @ np.bincount(kind, y, M), rcond=1e-10)[0]
+    return a - a.mean()
+
+
+def _soft_donor_effect(
+    y: np.ndarray,
+    donor: np.ndarray,
+    lie: np.ndarray,
+    cent: np.ndarray,
+    sig2: float,
+    D: int,
+    stays: np.ndarray | None = None,
+) -> np.ndarray:
+    """Rao-Blackwellized donor_effect integrating over Gaussian thinning responsibilities at SHALLOW depth."""
+    M = len(cent)
+    idx = np.arange(len(y), dtype=np.int64) if stays is None else np.flatnonzero(stays)
+    if len(idx) == 0:
+        return np.zeros(D, dtype=np.float64)
+    if M <= 1:
+        return donor_effect(y[idx], donor[idx], np.zeros(len(idx), dtype=np.int64), D, 1)
+    if not (np.isfinite(sig2) and sig2 > 1e-30):
+        return donor_effect(y[idx], donor[idx], nearest(lie[idx], cent), D, M)
+    c64 = np.asarray(cent, dtype=np.float64)
+    c_mean = np.mean(c64, axis=0)
+    c_c = c64 - c_mean[None, :]
+    c_norm2 = np.sum(c_c * c_c, axis=1)
+    inv_2s2 = 1.0 / (2.0 * float(sig2))
+    y_mean = float(np.mean(y[idx]))
+    n_mat = np.zeros((D, M), dtype=np.float64)
+    py = np.zeros(M, dtype=np.float64)
+    dy = np.zeros(D, dtype=np.float64)
+    step = max(1, min(TOGETHER, (2 ** 20) // max(M, 1)))
+    for s0 in range(0, len(idx), step):
+        sub = idx[s0:s0 + step]
+        lb = np.asarray(lie[sub], dtype=np.float64) - c_mean[None, :]
+        d2 = np.maximum(np.sum(lb * lb, axis=1, keepdims=True) + c_norm2[None, :] - 2.0 * (lb @ c_c.T), 0.0)
+        logits = -d2 * inv_2s2
+        logits -= np.max(logits, axis=1, keepdims=True)
+        P = np.exp(logits)
+        P /= np.maximum(np.sum(P, axis=1, keepdims=True), 1e-300)
+        yb = y[sub] - y_mean
+        db = donor[sub]
+        np.add.at(n_mat, db, P)
+        py += P.T @ yb
+        dy += np.bincount(db, yb, D)
+    col_sum = n_mat.sum(axis=0)
+    share = np.where(col_sum > 1e-300, n_mat / np.maximum(col_sum, 1e-300), 0.0)
+    deg = n_mat.sum(axis=1)
+    L = np.diag(deg) - share @ n_mat.T
+    rhs = dy - share @ py
+    act = deg > 1e-300
+    a = np.zeros(D, dtype=np.float64)
+    if np.count_nonzero(act) >= 2:
+        inv_sd = 1.0 / np.sqrt(deg[act])
+        L_norm = (inv_sd[:, None] * L[np.ix_(act, act)]) * inv_sd[None, :]
+        L_norm = 0.5 * (L_norm + L_norm.T)
+        ev, U = np.linalg.eigh(L_norm)
+        keep = ev > 1e-3
+        if np.any(keep):
+            rhs_norm = inv_sd * rhs[act]
+            b = U @ np.where(keep, (U.T @ rhs_norm) / np.where(keep, ev, 1.0), 0.0)
+            a[act] = inv_sd * b
     return a - a.mean()
 
 
@@ -522,6 +825,85 @@ class Logs:
         )
         return packed, step, noise
 
+    def expected_with_fewer(
+        self,
+        share: np.ndarray,
+        B: np.ndarray,
+        weight: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Deterministic analytical expectation of (step, noise, var_b) under Binomial(x, share) thinning.
+        var_b has shape (N, K): per-cell, per-axis variance of step = (H' - H) B.
+        Streams CSR or CompactCSR sub-blocks capped at <= LEAST // 32 (2**15) nonzeros via _raw_slice so peak memory
+        stays strictly bounded even at million-cell scale. 100% seed-independent and contrast-blind given share."""
+        N = int(self.X.shape[0])
+        sh = np.clip(np.broadcast_to(np.asarray(share, dtype=np.float64), (N,)), 0.0, 1.0)
+        step = np.zeros((N, B.shape[1]), dtype=np.float64)
+        noise = np.zeros((N, 2), dtype=np.float64)
+        var_b = np.zeros((N, B.shape[1]), dtype=np.float64)
+        if not np.any(sh < 1.0):
+            return step, noise, var_b
+        B2 = np.square(B.astype(np.float64))
+        cB = (self.centre @ B) if self.power else None
+        sub_cap = LEAST // 32
+        last = lambda x_val, add: np.log1p(add / (1.0 + add * (x_val - 1.0)))
+
+        def one(k: int) -> None:
+            i, j = self.pieces[k]
+            for r0, r1 in _row_subblocks(self.X.indptr, i, j, sub_cap):
+                sh_loc = sh[r0:r1]
+                if not np.any(sh_loc < 1.0):
+                    continue
+                d_new = np.where(sh_loc < 1.0, np.maximum(sh_loc * self.depth[r0:r1], 1.0), self.depth[r0:r1])
+                lift_new = d_new ** self.power
+                if int(self.X.indptr[r1]) <= int(self.X.indptr[r0]):
+                    if self.power:
+                        step[r0:r1] = -np.outer(lift_new - self.lift[r0:r1], cB)
+                    continue
+                orig_data, indices_loc, indptr_loc = self._raw_slice(r0, r1)
+                n_nz = len(orig_data)
+                if n_nz == 0:
+                    if self.power:
+                        step[r0:r1] = -np.outer(lift_new - self.lift[r0:r1], cB)
+                    continue
+                nn = np.diff(indptr_loc)
+                cell = np.repeat(np.arange(r0, r1), nn)
+                p_all = sh[cell]
+                x_all = orig_data.astype(np.float64)
+                cut = np.flatnonzero((p_all < 1.0) & (x_all > 0.0))
+                if len(cut) == 0:
+                    if self.power:
+                        step[r0:r1] = -np.outer(lift_new - self.lift[r0:r1], cB)
+                    continue
+                at = cell[cut]
+                at_loc = at - r0
+                gene = indices_loc[cut]
+                pa = p_all[cut]
+                xa = x_all[cut]
+                sa = (self.scale / d_new)[at_loc]
+                la = lift_new[at_loc]
+                s_old = (self.scale / self.depth)[at]
+                l_old = self.lift[at]
+
+                eh, eh2, ex_dn, ex_dn2 = _expected_binomial_log1p_moments(xa, pa, sa, need_moments=True)
+                h_old = np.log1p(s_old * xa) * l_old
+                diff_data = np.zeros(n_nz, dtype=np.float64)
+                diff_data[cut] = eh * la - h_old
+                diff_csr = sp.csr_matrix((diff_data, indices_loc, indptr_loc), shape=(r1 - r0, self.X.shape[1]))
+                step[r0:r1] = diff_csr @ B
+                if self.power:
+                    step[r0:r1] -= np.outer(lift_new - self.lift[r0:r1], cB)
+                diff_data.fill(0.0)
+                diff_data[cut] = np.maximum(eh2 - eh * eh, 0.0) * (la * la)
+                vh_csr = sp.csr_matrix((diff_data, indices_loc, indptr_loc), shape=(r1 - r0, self.X.shape[1]))
+                var_b[r0:r1] = vh_csr @ B2
+                if weight is not None:
+                    old_step = last(np.maximum(xa, 1.0), s_old) * l_old
+                    noise[r0:r1, 0] = np.bincount(at_loc, weight[gene] * old_step * ex_dn * la, r1 - r0)
+                    noise[r0:r1, 1] = np.bincount(at_loc, weight[gene] * ex_dn2 * (la * la), r1 - r0)
+
+        self.over(one)
+        return step, noise, var_b
+
     def noise(self, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The noise of H, summed over the genes with these weights for every cell, and over the cells for every gene."""
         out = np.zeros(self.X.shape[0])
@@ -658,6 +1040,49 @@ def stand_in(Z: np.ndarray, donor: np.ndarray, stays: np.ndarray) -> np.ndarray:
     return number
 
 
+def expected_thinned_embedding(
+    Z: np.ndarray,
+    X,
+    share: np.ndarray | float,
+    B: np.ndarray,
+    scale: float,
+    power: float = 0.0,
+    centre: np.ndarray | None = None,
+    fitted_params: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    threads: int = 1,
+) -> np.ndarray:
+    """Deterministic analytical expected thinned embedding E[Z'] under Binomial(X, share) thinning.
+    Handles p == 0, p == 1, zero-UMI cells, CompactCSR, sparse CSR/CSC, dense arrays, power != 0, centre,
+    B projection, and optional fitted() resolvent. 100% seed-independent and contrast-blind given share."""
+    Z64 = np.asarray(Z, dtype=np.float64)
+    N = int(X.shape[0])
+    sh = np.clip(np.broadcast_to(np.asarray(share, dtype=np.float64), (N,)), 0.0, 1.0)
+    if N == 0 or not np.any(sh < 1.0):
+        return np.asarray(Z, dtype=np.float32).copy()
+
+    if isinstance(X, CompactCSR) or sp.isspmatrix_csr(X):
+        X_use = X
+    elif sp.issparse(X):
+        X_use = X.tocsr()
+    else:
+        arr = np.asarray(X)
+        parts = [sp.csr_matrix(np.maximum(arr[i:i + TOGETHER], 0)) for i in range(0, N, TOGETHER)]
+        X_use = sp.vstack(parts, format="csr") if len(parts) > 1 else parts[0]
+
+    B64 = np.asarray(B, dtype=np.float64)
+    H = Logs(X_use, scale, threads, power=power, centre=centre)
+    if fitted_params is not None:
+        mean_f, turn, T_fit, w_fit, weight = fitted_params
+        B_use = B64 @ turn
+        step, noise, _ = H.expected_with_fewer(sh, B_use, weight)
+        old = H.times(B_use) - mean_f @ turn
+        move = (old + step - noise[:, :1] * T_fit * old) / (1.0 - np.minimum(noise[:, 1:], w_fit.max()) * T_fit) - old
+        return (Z64 + move @ turn.T).astype(np.float32)
+
+    step, _, _ = H.expected_with_fewer(sh, B64, None)
+    return (Z64 + step).astype(np.float32)
+
+
 def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.ndarray, X0: np.ndarray, seed: int, threads: int):
     """Both sides of the contrast x between donors (nuisance design X0) brought to the same distribution of depth per cell, in the embedding Z and in the counts X (cells x genes, CSR):
     molecules are left out at random, and cells lie where they would lie without them. leaf: population of every cell in Z. A function that gives, for look number 0, 1, ... at the study, each
@@ -665,8 +1090,8 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     N, D, M = len(donor), len(x), int(leaf.max()) + 1
     H = Logs(X, 1.0, threads)
     level = np.log(H.depth)
-    order = np.lexsort((np.bincount(donor, H.depth, D), np.bincount(donor, minlength=D)))                  # nothing depends on what the donors are called, not even the last digit
-    donor, x, X0 = np.argsort(order)[donor], x[order], X0[order]
+    donor_order = np.lexsort((np.bincount(donor, H.depth, D), np.bincount(donor, minlength=D)))                  # nothing depends on what the donors are called, not even the last digit
+    donor, x, X0 = np.argsort(donor_order)[donor], x[donor_order], X0[donor_order]
     differ = lambda kind: alike(depth := np.exp(donor_effect(level, donor, kind, D, M)), x, X0) / depth      # the share of its molecules that every donor keeps
     if min(differ(leaf).min(), differ(np.zeros_like(leaf)).min()) == 1:              # neither in the same places nor on the whole do the sides differ by more than chance
         return None
@@ -705,10 +1130,11 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     n_safe = np.maximum(n.ravel(), 1.0)
     free_scale = (n / np.maximum(free, 1.0)).reshape(D, M, 1)
 
+    slope = lambda x_v, y_v, w_v: float(np.clip((w_v * x_v * y_v).sum() / max((w_v * x_v * x_v).sum(), 1e-300), 0.0, 1.0))
+
     def with_fewer(share, draw, mode: str = "packed"):
         """Where the cells lie once every molecule of a cell has been kept with this probability, and (optionally) the compact counts."""
         counts, step, noise = H.with_fewer(share, anew(cells, seed, draw), genes, B, weight, mode=mode)
-        slope = lambda x, y, w_v: float(np.clip((w_v * x * y).sum() / max((w_v * x * x).sum(), 1e-300), 0.0, 1.0))
         by_donor = of_donors(step)
         by_flat = by_donor.reshape(D * M, -1)
         effect = apart(by_donor)
@@ -741,18 +1167,138 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         del step, noise
         return out_Z, counts
 
-    # depth of a donor: calibration draw 0 needs NO materialized counts (mode="none" saves 5.11 GiB!)
-    lie, _ = with_fewer(np.minimum(np.percentile(H.depth, SHALLOW) / H.depth, 1.0), 0, mode="none")
-    kind = nearest(lie, means(lie, leaf, M))
-    del lie
-    share = differ(kind)
-    if share.min() == 1:
+    def expected_places(share, return_var: bool = False, match_var: bool = False):
+        """Deterministic analytical expectation of where cells lie under Binomial(X, share) thinning (tiled in 8,192-row blocks).
+        When match_var=True, restores per-axis within-(donor, leaf) thinning variance deterministically
+        so reference-tree quantization sees matched first and second moments across thinned and unthinned donors."""
+        step, noise, var_b = H.expected_with_fewer(share, B, weight)
+        by_donor = of_donors(step)
+        by_flat = by_donor.reshape(D * M, -1)
+        effect = apart(by_donor)
+        sum_ws = np.zeros(D * M, dtype=np.float64)
+        sum_wl = np.zeros(D * M, dtype=np.float64)
+        sum_vb = np.zeros(D * M, dtype=np.float64)
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            c_b = code[s0:s1]
+            st_b = step[s0:s1]
+            there_b = old[s0:s1] + st_b
+            diff_b = st_b - by_flat[c_b]
+            sum_ws += np.bincount(c_b, weights=(there_b * diff_b).sum(axis=1), minlength=D * M)
+            sum_wl += np.bincount(c_b, weights=(there_b * left[s0:s1]).sum(axis=1), minlength=D * M)
+            sum_vb += np.bincount(c_b, weights=var_b[s0:s1].sum(axis=1), minlength=D * M)
+        ws_mat = (sum_ws / n_safe).reshape(D, M, 1) * free_scale
+        wl_mat = (sum_wl / n_safe).reshape(D, M, 1) * free_scale
+        v_dm = (sum_vb / n_safe).reshape(D, M, 1)
+        n_m = np.maximum(n.sum(axis=0), 1.0)
+        extra_denom = float(((n > 0) * (1.0 - n / n_m) * v_dm).sum())
+        gone = float(np.clip((n * effect * rest).sum() / max((n * effect * effect).sum() + extra_denom, 1e-300), 0.0, 1.0))
+        hidden = round(slope(apart(ws_mat + v_dm, free), wl_mat, free), 2)
+        fit = (1.0 - hidden) * T
+        h2 = (1.0 - hidden) ** 2
+        turn_T = turn.T
+        K_dim = Z.shape[1]
+        var_eff = np.empty(N, dtype=np.float64) if return_var else None
+
+        if not match_var:
+            out_Z = np.empty_like(Z, dtype=np.float32)
+            for s0 in range(0, N, 8192):
+                s1 = min(s0 + 8192, N)
+                u_b = by_flat[code[s0:s1]]
+                st_b = step[s0:s1]
+                st_b -= hidden * (st_b - u_b)
+                o_b = old[s0:s1]
+                denom_b = 1.0 - np.minimum(noise[s0:s1, 1:], w_max) * fit
+                mv_b = (o_b + st_b - noise[s0:s1, :1] * fit * o_b) / denom_b - o_b - gone * u_b
+                out_Z[s0:s1] = (np.rint((Z[s0:s1].astype(np.float64) + mv_b @ turn_T) / grid) * grid).astype(np.float32)
+                if return_var:
+                    var_eff[s0:s1] = (h2 * var_b[s0:s1] / (np.maximum(denom_b, 1e-6) ** 2)).sum(axis=1)
+            del step, noise, var_b
+            return (out_Z, var_eff) if return_var else out_Z
+
+        # match_var=True: overwrite step in-place with Y_det = Z_det @ turn to avoid extra N x K float64 allocations
+        sum_y = np.zeros((D * M, K_dim), dtype=np.float64)
+        sum_vthin = np.zeros((D * M, K_dim), dtype=np.float64)
+        sum_y_all = np.zeros(K_dim, dtype=np.float64)
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            c_b = code[s0:s1]
+            u_b = by_flat[c_b]
+            st_b = step[s0:s1]
+            st_b -= hidden * (st_b - u_b)
+            o_b = old[s0:s1]
+            denom_b = 1.0 - np.minimum(noise[s0:s1, 1:], w_max) * fit
+            mv_b = (o_b + st_b - noise[s0:s1, :1] * fit * o_b) / denom_b - o_b - gone * u_b
+            y_b = (Z[s0:s1].astype(np.float64) + mv_b @ turn_T) @ turn
+            step[s0:s1] = y_b
+            sum_y_all += y_b.sum(axis=0)
+            vt_b = h2 * var_b[s0:s1] / (np.maximum(denom_b, 1e-6) ** 2)
+            if return_var:
+                var_eff[s0:s1] = vt_b.sum(axis=1)
+            for k_i in range(K_dim):
+                sum_y[:, k_i] += np.bincount(c_b, weights=y_b[:, k_i], minlength=D * M)
+                sum_vthin[:, k_i] += np.bincount(c_b, weights=vt_b[:, k_i], minlength=D * M)
+        del noise, var_b
+
+        mu_dm_flat = sum_y / n_safe[:, None]
+        mean_y = sum_y_all / max(N, 1)
+        sum_dev2 = np.zeros((D * M, K_dim), dtype=np.float64)
+        sum_gvar = np.zeros(K_dim, dtype=np.float64)
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            c_b = code[s0:s1]
+            y_b = step[s0:s1]
+            dev2_b = np.square(y_b - mu_dm_flat[c_b])
+            for k_i in range(K_dim):
+                sum_dev2[:, k_i] += np.bincount(c_b, weights=dev2_b[:, k_i], minlength=D * M)
+            sum_gvar += np.square(y_b - mean_y).sum(axis=0)
+        v_det = (sum_dev2 / n_safe[:, None]).reshape(D, M, K_dim)
+        v_leaf = (n * v_det).sum(axis=0, keepdims=True) / np.maximum(n.sum(axis=0, keepdims=True), 1.0)
+        v_det_sm = (free * v_det + v_leaf) / np.maximum(n, 1.0)
+        v_thin = (sum_vthin / n_safe[:, None]).reshape(D, M, K_dim)
+        gvar = np.maximum(sum_gvar / max(N, 1), 1e-30)[None, None, :]
+        stretch_flat = np.where(v_det_sm > 1e-6 * gvar, np.sqrt((v_det_sm + v_thin) / np.maximum(v_det_sm, 1e-30)), 1.0).reshape(D * M, K_dim)
+
+        out_Z = np.empty_like(Z, dtype=np.float32)
+        for s0 in range(0, N, 8192):
+            s1 = min(s0 + 8192, N)
+            c_b = code[s0:s1]
+            mu_b = mu_dm_flat[c_b]
+            z_b = (mu_b + (step[s0:s1] - mu_b) * stretch_flat[c_b]) @ turn_T
+            out_Z[s0:s1] = (np.rint(z_b / grid) * grid).astype(np.float32)
+        del step
+        return (out_Z, var_eff) if return_var else out_Z
+
+    # depth of a donor: that of its cells against cells of the same kind in others. Of what kind a cell is may not depend on its depth: it is asked where the cells would lie had all been
+    # sequenced as little as the shallowest (deterministically via Rao-Blackwellized expected coordinates and thinning variance, so kind, fade and share are 100% seed-independent)
+    lie, var_low = expected_places(np.minimum(np.percentile(H.depth, SHALLOW) / H.depth, 1.0), return_var=True)
+    sum_c = np.zeros((M, Z.shape[1]), dtype=np.float64)
+    cnt_c = np.maximum(np.bincount(leaf, minlength=M), 1).astype(np.float64)
+    for s0 in range(0, N, 8192):
+        s1 = min(s0 + 8192, N)
+        lf_b = leaf[s0:s1]
+        lb = lie[s0:s1].astype(np.float64)
+        for k_i in range(Z.shape[1]):
+            sum_c[:, k_i] += np.bincount(lf_b, weights=lb[:, k_i], minlength=M)
+    cent_low = sum_c / cnt_c[:, None]
+    sq_sum = 0.0
+    for s0 in range(0, N, 8192):
+        s1 = min(s0 + 8192, N)
+        lb = lie[s0:s1].astype(np.float64) - cent_low[leaf[s0:s1]]
+        sq_sum += float(np.sum(lb * lb) + np.sum(var_low[s0:s1]))
+    sig2_low = (sq_sum / max(N, 1)) / max(Z.shape[1], 1)
+    del var_low
+    dep_low = np.exp(_soft_donor_effect(level, donor, lie, cent_low, sig2_low, D))
+    share = alike(dep_low, x, X0) / dep_low
+    if share.min() == 1 or not np.any(share == 1):
         return None
 
-    # Fade calibration draw needs ONLY (2, N) wealth (mode="wealth" saves 5.11 GiB + 15.33 GiB!)
+    # There are no cells with next to nothing in them: such cells are filtered out before a study is looked at. So of the cells that have left out molecules those go that would not have passed:
+    # that have fewer counts, or fewer genes, than max(min, Gumbel extreme-value tail fence anchored on the SHALLOW and 10*SHALLOW log-percentiles of the donors who keep everything), making the floor immune to isolated near-empty outlier cells. As those that stay are richer than all were, a little more is left out, until the donors have the
+    # depth that they are to have. How counts and genes of a cell fade with its share is read analytically from exact closed-form binomial expectations
+    share_init = share
     keeps, log = share == 1, np.log(share)
-    rich = wealth(X)
-    some = H.with_fewer(share[donor], anew(cells, seed), genes, mode="wealth")[0]
+    rich, some = wealth(X), expected_wealth(X, share[donor], threads)
     w_keep = rich[:, keeps[donor]]
     q_lo, q_hi = np.percentile(np.log(np.maximum(w_keep, 1.0)), [SHALLOW, 10.0 * SHALLOW], axis=1)
     z_lo, z_hi = float(-ndtri(SHALLOW / 100.0)), float(-ndtri(10.0 * SHALLOW / 100.0))
@@ -761,8 +1307,8 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     fence = np.exp(q_lo - max(z_ext - z_lo, 0.0) / (z_lo - z_hi) * (q_hi - q_lo))
     least = np.maximum(w_keep.min(axis=1), fence)[:, None]
     with np.errstate(divide="ignore", invalid="ignore"):
-        fade = np.where(keeps[donor], 0.0, np.log(some / rich) / log[donor])
-    effect = lambda log, stays: donor_effect((level + log[donor])[stays], donor[stays], kind[stays], D, M)
+        fade = np.where(keeps[donor] | (rich <= 0.0), 0.0, np.log(np.maximum(some, 1e-300) / np.maximum(rich, 1e-300)) / log[donor])
+    effect = lambda log, stays: _soft_donor_effect(level + log[donor], donor, lie, cent_low, sig2_low, D, stays)
     aim = effect(log, np.ones(N, dtype=bool))
     aim -= aim[keeps].mean()
     for _ in range(ROUNDS):
@@ -773,6 +1319,11 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         if np.abs(step).max() < 1e-3:
             break
     share = np.round(np.exp(log), 9)
+    exp_final = some if np.array_equal(share, share_init) else expected_wealth(X, share[donor], threads)
+    stays_det = (exp_final >= least).all(axis=0)
+    stays_det |= np.bincount(donor[stays_det], minlength=D)[donor] == 0
+    del lie, cent_low, some, exp_final
+    expected_Z = expected_places(share[donor], match_var=True)
 
     use_compact = bool(_COMPACT_LOOKS.get() or isinstance(X, CompactCSR))
 
@@ -788,6 +1339,10 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
             else:
                 counts.data[np.repeat(~stays, np.diff(counts.indptr))] = 0
         return places, counts, stays
+    look.share = share[np.argsort(donor_order)]
+    look.fade = fade
+    look.expected_Z = expected_Z
+    look.expected_stays = stays_det
     return look
 
 
@@ -812,4 +1367,8 @@ def both_sides_alike(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: n
         n = np.bincount(donor[at], minlength=D)
         stays[at[np.arange(len(at)) - np.repeat(np.cumsum(n) - n, n) >= np.repeat(crowd(n), n)]] = False
         return (places, counts, slice(None), slice(None)) if stays.all() else (places[stays], counts, stays, stand_in(places, donor, stays))
+    look.share = None if fewer is None else fewer.share
+    look.fade = None if fewer is None else fewer.fade
+    look.expected_Z = None if fewer is None else fewer.expected_Z
+    look.expected_stays = None if fewer is None else fewer.expected_stays
     return look

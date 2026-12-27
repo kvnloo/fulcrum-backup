@@ -780,3 +780,293 @@ def test_reproject_onto_manifold_scale_invariant_e2e():
     assert int(np.sum(r1.da_sig != r2.da_sig)) == 0
     np.testing.assert_allclose(r1.da_fdr, r2.da_fdr, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(r1.da_lfc, r2.da_lfc, rtol=1e-4, atol=1e-4)
+
+
+def test_f2_at_equal_depth_setup_seed_independent_and_analytical_wealth():
+    """F2: expected_wealth matches closed-form binomial expectations across CSR/CSC/dense and edge cases,
+    and at_equal_depth / both_sides_alike setup (share, fade, expected_Z, expected_stays) is 100% seed-independent."""
+    rng = np.random.default_rng(101)
+    C = rng.poisson(2.5, size=(120, 60)).astype(np.int32)
+    C[0, :] = 0          # zero-UMI cell
+    C[1, 0] = 25         # large count (> 8)
+    C[2, :5] = [1, 2, 4, 8, 12]
+    X_csr = sp.csr_matrix(C)
+    # Also inject explicit stored zeros in a CSR copy
+    coo = X_csr.tocoo()
+    X_sz = sp.coo_matrix(
+        (np.r_[coo.data, np.zeros(15, dtype=np.int32)], (np.r_[coo.row, np.arange(15)], np.r_[coo.col, np.arange(15)])),
+        shape=X_csr.shape,
+    ).tocsr()
+    share = rng.uniform(0.05, 0.95, size=120)
+    share[0] = 0.4       # zero-UMI cell with p < 1
+    share[3] = 0.0       # p == 0
+    share[4] = 1.0       # p == 1
+
+    w_csr = dp.expected_wealth(X_csr, share, threads=2)
+    w_csc = dp.expected_wealth(X_csr.tocsc(), share, threads=2)
+    w_den = dp.expected_wealth(C, share, threads=2)
+    w_sz = dp.expected_wealth(X_sz, share, threads=1)
+    np.testing.assert_allclose(w_csc, w_csr, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(w_den, w_csr, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(w_sz, w_csr, rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(w_csr))
+    # Exact analytical ground truth
+    tot_ref = share * C.sum(axis=1)
+    genes_ref = np.sum(np.where(C > 0, 1.0 - (1.0 - share[:, None]) ** C, 0.0), axis=1)
+    np.testing.assert_allclose(w_csr[0], tot_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(w_csr[1], genes_ref, rtol=1e-12, atol=1e-12)
+    assert w_csr[0, 0] == 0.0 and w_csr[1, 0] == 0.0
+    assert w_csr[0, 3] == 0.0 and w_csr[1, 3] == 0.0
+    assert w_csr[0, 4] == float(C[4].sum()) and w_csr[1, 4] == float((C[4] > 0).sum())
+
+    # Exact seed-independence of at_equal_depth & both_sides_alike setup across seeds
+    Z, X, donor, kind, _ = study(11, 1 / 3, cells=100, genes=240)
+    f0 = dp.at_equal_depth(Z, X, donor, kind, ARM, np.ones((12, 1)), seed=0, threads=2)
+    assert f0 is not None
+    for s in (1, 7, 42):
+        fs = dp.at_equal_depth(Z, X, donor, kind, ARM, np.ones((12, 1)), seed=s, threads=2)
+        assert fs is not None
+        np.testing.assert_array_equal(fs.share, f0.share)
+        np.testing.assert_array_equal(fs.fade, f0.fade)
+        np.testing.assert_array_equal(fs.expected_Z, f0.expected_Z)
+        np.testing.assert_array_equal(fs.expected_stays, f0.expected_stays)
+    # Stochastic i.i.d. looks still differ across seeds (exchangeable thinning preserved)
+    _, cnt0, _ = f0(0)
+    _, cnt1, _ = dp.at_equal_depth(Z, X, donor, kind, ARM, np.ones((12, 1)), seed=1, threads=2)(0)
+    assert not np.array_equal(cnt0.data, cnt1.data)
+
+
+def test_f1_expected_thinned_embedding_accuracy_and_edge_cases():
+    """F1: expected_thinned_embedding matches Monte Carlo thinning mean across power == 0, power != 0,
+    fitted resolvent, CSR/CSC/dense, and edge cases (p == 0, p == 1, zero-UMI, x <= 8, x > 8 with small x*p)."""
+    rng = np.random.default_rng(202)
+    # 1. Edge cases + CSR/CSC/dense parity (including power != 0, centre, fitted resolvent)
+    N, G, K = 80, 50, 4
+    C = rng.poisson(2.0, size=(N, G)).astype(np.int32)
+    C[0, :] = 0             # zero-UMI cell
+    C[1, :6] = [1, 3, 8, 9, 20, 80]
+    X_csr = sp.csr_matrix(C)
+    Z = rng.normal(size=(N, K)).astype(np.float32)
+    B = rng.normal(scale=0.1, size=(G, K))
+    share = rng.uniform(0.05, 0.9, size=N)
+    share[0] = 0.3          # zero-UMI cell
+    share[1] = 0.02         # triggers x > 8 with small x*p <= 8
+    share[2] = 0.0          # p == 0
+    share[3] = 1.0          # p == 1
+
+    for power in (0.0, 0.375):
+        H = dp.Logs(X_csr, 1e4, 1, power=power)
+        centre = H.centre if power else None
+        fp = dp.fitted(H, B)
+        for use_fit in (None, fp):
+            z_csr = dp.expected_thinned_embedding(Z, X_csr, share, B, 1e4, power=power, centre=centre, fitted_params=use_fit, threads=2)
+            z_csc = dp.expected_thinned_embedding(Z, X_csr.tocsc(), share, B, 1e4, power=power, centre=centre, fitted_params=use_fit, threads=1)
+            z_den = dp.expected_thinned_embedding(Z, C, share, B, 1e4, power=power, centre=centre, fitted_params=use_fit, threads=1)
+            assert np.all(np.isfinite(z_csr))
+            np.testing.assert_allclose(z_csc, z_csr, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(z_den, z_csr, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(z_csr[3], Z[3], rtol=1e-6, atol=1e-6)  # p == 1 unchanged
+            np.testing.assert_allclose(z_csr[0], Z[0], rtol=1e-6, atol=1e-6)  # zero-UMI unchanged
+
+    # 2. Accuracy vs Monte Carlo thinning mean on real log1p-PCA with fitted resolvent
+    Z_s, X_s, donor_s, _, _ = study(13, 1 / 3, cells=60, genes=200)
+    N_s, D_s = len(donor_s), 12
+    H_s = dp.Logs(X_s, 1e4, 1)
+    test_m = np.arange(N_s) % 10 == 5
+    B_s, _ = dp.encoder(dp.Logs(X_s, 1e4, 1, True), Z_s, donor_s, D_s, test_m, 1e-4)
+    fp_s = dp.fitted(H_s, B_s)
+    mean_f, turn, T_fit, w_fit, weight = fp_s
+    B_rot = B_s @ turn
+    old_s = H_s.times(B_rot) - mean_f @ turn
+    sh_s = np.where(ARM[donor_s] == 1, 1.0 / 3.0, 1.0)
+    Z_an = dp.expected_thinned_embedding(Z_s, X_s, sh_s, B_s, 1e4, power=0.0, fitted_params=fp_s, threads=2)
+    cells_h, genes_h = dp.lots(X_s, 1)
+    mc_mean = np.zeros_like(Z_s, dtype=np.float64)
+    n_mc = 100
+    for dr in range(1, n_mc + 1):
+        _, st, ns = H_s.with_fewer(sh_s, dp.anew(cells_h, 0, dr), genes_h, B_rot, weight)
+        mv = (old_s + st - ns[:, :1] * T_fit * old_s) / (1.0 - np.minimum(ns[:, 1:], w_fit.max()) * T_fit) - old_s
+        mc_mean += (Z_s + mv @ turn.T) / n_mc
+    deep = ARM[donor_s] == 1
+    rms_an = float(np.sqrt(np.mean((Z_an[deep] - mc_mean[deep]) ** 2)))
+    rms_raw = float(np.sqrt(np.mean((Z_s[deep] - mc_mean[deep]) ** 2)))
+    mean_err = float(np.linalg.norm((Z_an[deep] - mc_mean[deep]).mean(axis=0)))
+    mean_raw = float(np.linalg.norm((Z_s[deep] - mc_mean[deep]).mean(axis=0)))
+    assert rms_an < 0.15 * rms_raw
+    assert mean_err < 0.05 * mean_raw
+
+
+def test_f2_soft_donor_effect_small_mass_shift_invariance_and_disconnected():
+    """F2 regression: _soft_donor_effect maintains exact L @ 1 = 0 shift invariance on small-mass
+    leaves (0 < col_sum < 1), rejects spurious Gaussian-tail bridge eigenvalues across disconnected
+    donor islands, and handles empty stays cleanly."""
+    rng = np.random.default_rng(303)
+    D, M, K = 8, 25, 6
+    n_per = 50
+    N = D * n_per
+    donor = np.repeat(np.arange(D), n_per)
+    cent = rng.normal(0.0, 2.0, (M, K))
+    # Push 10 leaves far away so their soft responsibility column sums sit strictly in (0, 0.5)
+    cent[15:] += 7.5
+    lie = cent[rng.integers(0, 15, size=N)] + rng.normal(0.0, 0.8, (N, K))
+    true_a = np.where(np.arange(D) < 4, -0.5, 0.5)
+    y = 7.5 + true_a[donor] + rng.normal(0.0, 0.2, N)
+
+    a0 = dp._soft_donor_effect(y, donor, lie, cent, 1.0, D)
+    a_shift = dp._soft_donor_effect(y + 100.0, donor, lie, cent, 1.0, D)
+    assert np.all(np.isfinite(a0))
+    np.testing.assert_allclose(a_shift, a0, atol=1e-12, rtol=1e-12)
+    assert float(np.max(np.abs(a0 - true_a))) < 0.15
+
+    # Disconnected donor islands (each arm sits in separated leaves with tiny Gaussian tail overlap):
+    # rcond=1e-3 must prevent Gaussian-tail bridge blowup (|a| stays bounded, shift invariant)
+    cent_dis = np.zeros((D, K), dtype=np.float64)
+    cent_dis[:, 0] = np.arange(D) * 6.0
+    lie_dis = cent_dis[donor] + rng.normal(0.0, 0.5, (N, K))
+    a_dis0 = dp._soft_donor_effect(y, donor, lie_dis, cent_dis, 0.5, D)
+    a_dis1 = dp._soft_donor_effect(y + 100.0, donor, lie_dis, cent_dis, 0.5, D)
+    np.testing.assert_allclose(a_dis1, a_dis0, atol=1e-12, rtol=1e-12)
+    assert float(np.max(np.abs(a_dis0))) < 1e-6
+
+    # Empty stays mask returns zero vector without error
+    a_empty = dp._soft_donor_effect(y, donor, lie, cent, 1.0, D, stays=np.zeros(N, dtype=bool))
+    np.testing.assert_array_equal(a_empty, np.zeros(D, dtype=np.float64))
+
+
+def test_f1_expected_binomial_log1p_moments_continuity_and_tail_safety():
+    """F1 regression: _expected_binomial_log1p_moments has no cliff across x*p = 8 -> 8.001 or
+    x*r = 32 -> 32.001, no underflow near p = 1 - 1e-12, and matches exact binomial pmf moments."""
+    from scipy.stats import binom
+
+    xs = np.array([1, 8, 9, 32, 64, 500, 1000, 5000], dtype=np.float64)
+    ps = np.array([0.0, 1e-6, 0.008, 0.008001, 0.032, 0.032001, 0.5, 0.968, 0.967999, 1.0 - 1e-12])
+    ss = np.array([0.1, 10.0, 100.0])
+    gx, gp, gs = np.meshgrid(xs, ps, ss, indexing="ij")
+    fx, fp, fs = gx.ravel(), gp.ravel(), gs.ravel()
+    eh, eh2, ed1, ed2 = dp._expected_binomial_log1p_moments(fx, fp, fs, need_moments=True)
+    var = np.maximum(eh2 - eh * eh, 0.0)
+    assert np.all(np.isfinite(eh)) and np.all(np.isfinite(var)) and np.all(np.isfinite(ed1)) and np.all(np.isfinite(ed2))
+
+    for x, p, s, e_hat, v_hat, d1_hat, d2_hat in zip(fx, fp, fs, eh, var, ed1, ed2):
+        if p == 0.0:
+            assert e_hat == 0.0 and v_hat == 0.0 and d1_hat == 0.0 and d2_hat == 0.0
+            continue
+        xi = int(x)
+        mu = xi * p
+        sd = np.sqrt(xi * p * (1.0 - p))
+        lo = max(1, int(np.floor(mu - 12.0 * sd - 20)))
+        hi = min(xi, int(np.ceil(mu + 12.0 * sd + 20)))
+        ks = np.arange(lo, hi + 1, dtype=np.float64)
+        pmf = binom.pmf(ks, xi, p)
+        lv = np.log1p(s * ks)
+        dl = np.log1p(s / (1.0 + s * (ks - 1.0)))
+        e_ex = float(np.sum(pmf * lv))
+        v_ex = max(float(np.sum(pmf * lv * lv)) - e_ex * e_ex, 0.0)
+        d1_ex = float(np.sum(pmf * ks * dl))
+        d2_ex = float(np.sum(pmf * ks * dl * dl))
+        assert abs(e_hat - e_ex) < 1e-4
+        if v_ex > 1e-8:
+            assert abs(v_hat - v_ex) / v_ex < 0.01
+        if d1_ex > 1e-8:
+            assert abs(d1_hat - d1_ex) / d1_ex < 0.005
+        if d2_ex > 1e-8:
+            assert abs(d2_hat - d2_ex) / d2_ex < 0.005
+
+    # Smooth continuity across both old (x*p=8) and new (x*r=32) regime boundaries
+    for p_lo, p_hi in [(0.008, 0.008001), (0.032, 0.032001), (0.968, 0.967999)]:
+        a = dp._expected_binomial_log1p_moments(np.array([1000.0]), np.array([p_lo]), np.array([100.0]))
+        b = dp._expected_binomial_log1p_moments(np.array([1000.0]), np.array([p_hi]), np.array([100.0]))
+        va, vb = max(a[1][0] - a[0][0] ** 2, 0.0), max(b[1][0] - b[0][0] ** 2, 0.0)
+        assert abs(b[0][0] - a[0][0]) < 2e-4
+        assert abs(vb - va) / max(va, 1e-12) < 0.005
+        assert abs(b[3][0] - a[3][0]) / max(a[3][0], 1e-12) < 0.002
+
+
+def test_f1_f2_compact_csr_and_backed_h5ad_bit_exact_parity(tmp_path):
+    """F1/F2 + v0.16.0: CompactCSR matches scipy.sparse.csr_matrix bit-for-bit (0.0 diff) for
+    expected_wealth, expected_thinned_embedding, both_sides_alike (_COMPACT_LOOKS=True), and backed='r' fulcrum.fit()."""
+    import anndata as ad
+    import pandas as pd
+    import fulcrum as fl
+    from fulcrum._packed import CompactCSR
+
+    Z, X_csr, donor, kind, _ = study(13, 1 / 3, cells=60, genes=180)
+    N, G = X_csr.shape
+    h5_raw = tmp_path / "raw_study.h5ad"
+    ad.AnnData(X=X_csr).write_h5ad(h5_raw)
+    a_raw = ad.read_h5ad(h5_raw, backed="r")
+    try:
+        X_pk, is_nc, _ = CompactCSR.ingest_backed(a_raw.X, chunk_rows=128)
+    finally:
+        a_raw.file.close()
+    assert not is_nc and X_pk is not None
+
+    rng = np.random.default_rng(77)
+    share = rng.uniform(0.1, 0.95, size=N)
+    share[0], share[1] = 0.0, 1.0
+
+    # 1. expected_wealth bit-exact parity (full + row-masked CompactCSR)
+    np.testing.assert_array_equal(dp.expected_wealth(X_pk, share, threads=2), dp.expected_wealth(X_csr, share, threads=2))
+    stays_m = rng.random(N) > 0.25
+    X_pk_m = X_pk.mask_rows(stays_m)
+    X_csr_m = X_csr.copy()
+    X_csr_m.data[np.repeat(~stays_m, np.diff(X_csr_m.indptr))] = 0
+    X_csr_m.eliminate_zeros()
+    np.testing.assert_array_equal(dp.expected_wealth(X_pk_m, share, threads=2), dp.expected_wealth(X_csr_m, share, threads=2))
+
+    # 2. expected_thinned_embedding bit-exact parity (power == 0 and power != 0, with & without fitted_params)
+    B = rng.normal(scale=0.1, size=(G, Z.shape[1]))
+    for power in (0.0, 0.375):
+        H_csr = dp.Logs(X_csr, 1e4, 2, power=power)
+        centre = H_csr.centre if power else None
+        fp = dp.fitted(H_csr, B)
+        for use_fit in (None, fp):
+            z_pk = dp.expected_thinned_embedding(Z, X_pk, share, B, 1e4, power=power, centre=centre, fitted_params=use_fit, threads=2)
+            z_cs = dp.expected_thinned_embedding(Z, X_csr, share, B, 1e4, power=power, centre=centre, fitted_params=use_fit, threads=2)
+            np.testing.assert_array_equal(z_pk, z_cs)
+
+    # 3. both_sides_alike bit-exact parity under _COMPACT_LOOKS=True
+    X0 = np.ones((len(ARM), 1))
+    tok = dp._COMPACT_LOOKS.set(True)
+    try:
+        f_pk = dp.both_sides_alike(Z, X_pk, donor, kind, ARM, X0, seed=0, threads=2)
+        f_cs = dp.both_sides_alike(Z, X_csr, donor, kind, ARM, X0, seed=0, threads=2)
+    finally:
+        dp._COMPACT_LOOKS.reset(tok)
+    assert f_pk is not None and f_cs is not None
+    np.testing.assert_array_equal(f_pk.share, f_cs.share)
+    np.testing.assert_array_equal(f_pk.fade, f_cs.fade)
+    np.testing.assert_array_equal(f_pk.expected_Z, f_cs.expected_Z)
+    np.testing.assert_array_equal(f_pk.expected_stays, f_cs.expected_stays)
+    for k_look in (0, 1):
+        p_pk, c_pk, st_pk, sn_pk = f_pk(k_look)
+        p_cs, c_cs, st_cs, sn_cs = f_cs(k_look)
+        assert isinstance(c_pk, CompactCSR) and isinstance(c_cs, CompactCSR)
+        np.testing.assert_array_equal(p_pk, p_cs)
+        assert (c_pk.tocsr() - c_cs.tocsr()).nnz == 0
+        np.testing.assert_array_equal(st_pk, st_cs)
+        np.testing.assert_array_equal(sn_pk, sn_cs)
+
+    # 4. End-to-end fulcrum.fit() parity on backed='r' .h5ad vs in-memory AnnData
+    sids = np.array([f"D{d:02d}" for d in donor])
+    conds = pd.Categorical(["ctrl" if ARM[d] == 0 else "case" for d in donor], categories=["ctrl", "case"])
+    adata_mem = ad.AnnData(
+        X=X_csr,
+        obs=pd.DataFrame({"donor": sids, "condition": conds}, index=[f"c{i}" for i in range(N)]),
+        obsm={"X_pca": Z.astype(np.float32)},
+    )
+    h5_fit = tmp_path / "fit_study.h5ad"
+    adata_mem.write_h5ad(h5_fit)
+    adata_bak = ad.read_h5ad(h5_fit, backed="r")
+    try:
+        r_mem = fl.fit(adata_mem, design="~ condition", sample_key="donor", contrast="condition[T.case]", use_rep="X_pca", test_intrinsic=True, align="auto", device="cpu", seed=0)
+        r_bak = fl.fit(adata_bak, design="~ condition", sample_key="donor", contrast="condition[T.case]", use_rep="X_pca", test_intrinsic=True, align="auto", device="cpu", seed=0)
+    finally:
+        adata_bak.file.close()
+    np.testing.assert_array_equal(r_mem.da_fdr, r_bak.da_fdr)
+    np.testing.assert_array_equal(r_mem.da_lfc, r_bak.da_lfc)
+    np.testing.assert_array_equal(r_mem.state_fdr, r_bak.state_fdr)
+    np.testing.assert_array_equal(r_mem.state_sig, r_bak.state_sig)
+    assert r_mem.states.genes.equals(r_bak.states.genes)
+
+

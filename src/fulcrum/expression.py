@@ -95,11 +95,11 @@ def variance_prior(ratio: np.ndarray, df: float) -> tuple[float, float]:
 class References:
     """The contrast x between donors in studies in which it means nothing: its values dealt out anew among the donors that are present, within strata. The same dealing serves all
     communities, so a reference set is one study: a donor is on the same side nearly everywhere. All different dealings are used if they are few, else so many of them that a p-value of
-    alpha has a standard error of alpha / 5, shared out among all looks at the study. If there are fewer than 1 / alpha, no p-value could be as low as alpha, and an assumption has to
+    alpha has a standard error of alpha / 5 in every look at the study. If there are fewer than 1 / alpha, no p-value could be as low as alpha, and an assumption has to
     help: donors are alike and differ from each other normally, so that any direction is as good as the contrast (Langsrud 2005)."""
 
     def __init__(self, x: np.ndarray, stratum: np.ndarray, alpha: float, rng: np.random.Generator, looks: int = 1):
-        D, sets = len(x), math.ceil(25 * (1 - alpha) / alpha / looks)
+        D, sets = len(x), math.ceil(25 * (1 - alpha) / alpha)
         x = x if x[0] <= x.mean() else -x                            # the same sets whichever side is called which
         dealt = StratifiedPermutationStream(x, stratum, rng).draw_batch(sets)[0]
         self.few = 1 > alpha * (len(dealt) + 1)
@@ -850,11 +850,7 @@ class StateTest:
         })
         if not len(nodes):
             return empty_df
-        gene_refs = (
-            References(self.x, self._stratum_ord, self.alpha, np.random.default_rng([self.seed, getattr(self, "_looks", 1)]), looks=1)
-            if getattr(self, "_looks", 1) > 1
-            else states.references
-        )
+        gene_refs = states.references
         gene_sets = len(gene_refs.numbers)
 
         def judged(i, every):
