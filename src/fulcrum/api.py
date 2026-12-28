@@ -56,10 +56,10 @@ class FulcrumResult:
     n_draws_used: int = 0           # Exact number of null draws evaluated
     mc_se_q: float = 0.0            # Monte Carlo SE estimate sqrt(alpha*(1-alpha)/n_draws) on DA p-values
     mc_se_lfdr: float = 0.0         # Monte Carlo SE estimate on DA p-values
-    n_draws_capped: bool = False    # never, since the number of draws is fixed beforehand
+    n_draws_capped: bool = False    # never: draws end when p-values are known well enough
     reference_weight_share: float = 1.0  # Spectral heat-trace gauge weight supporting chosen reference
     alt_reference_lfc_shift: float | None = None  # Alternative reference shift (log2) if ref share < 0.5
-    da_neglog10_p: np.ndarray | None = None  # (N,) -log10 tail abundance shift score
+    da_neglog10_p: np.ndarray | None = None  # (N,) evidence for a change in abundance, on the scale of -log10 p, evened out among neighbours: to rank by; calls are made by da_fdr
     intrinsic_skipped_non_count: bool = False
     intrinsic_skipped_reason: str | None = None
     state_doubt: np.ndarray | None = None      # (N,) probability that the expression of the cell's population did not change
@@ -261,9 +261,11 @@ def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> tuple[np.ndarray, n
     for i in parts:
         y = of(i) - middle
         spread += y.T @ y / len(Z)
+    rms = float(np.sqrt(max(float(np.trace(spread)) / max(len(axes), 1), 0.0)))
+    scale_rms = rms if rms > 0.0 else 1.0
     turn = np.linalg.eigh(spread)[1][:, ::-1]
     for i in parts:
-        y = (of(i) - middle) @ turn
+        y = ((of(i) - middle) @ turn) / scale_rms
         far[some[i:i + 2 ** 16]] = np.einsum("ij,ij->i", y, y)
         places[some[i:i + 2 ** 16]] = y
         tail += (y ** 3).sum(axis=0)
@@ -271,12 +273,19 @@ def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> tuple[np.ndarray, n
     total = np.zeros(D, dtype=np.uint64)
     np.add.at(total, donor, key)
     order, back = np.lexsort((total, np.bincount(donor[some], far[some], D), n)), np.argsort(axes)
-    return order, some[np.lexsort((far[some], np.argsort(order)[donor[some]]))], (places * up).astype(np.float32), (turn * up)[back], middle[back]
+    return order, some[np.lexsort((far[some], np.argsort(order)[donor[some]]))], (places * up).astype(np.float32), (turn * (up * scale_rms))[back], middle[back]
 
 
 def _in_the_table(qm: QuantizedManifold, turn: np.ndarray, middle: np.ndarray) -> QuantizedManifold:
     """The manifold in the coordinates of the table (_by_content)."""
-    return replace(qm, leaf_centroids=qm.leaf_centroids @ turn.T + middle, tree=replace(qm.tree, centre=qm.tree.centre @ turn.T), origin=qm.origin @ turn.T + middle)
+    s2 = float(np.square(turn[:, 0]).sum()) if turn.shape[1] else 1.0
+    return replace(
+        qm,
+        leaf_centroids=qm.leaf_centroids @ turn.T + middle,
+        leaf_iso_vars=qm.leaf_iso_vars * s2,
+        tree=replace(qm.tree, centre=qm.tree.centre @ turn.T, spread=qm.tree.spread * s2),
+        origin=qm.origin @ turn.T + middle,
+    )
 
 
 def _by_name(qm: QuantizedManifold, names: np.ndarray) -> QuantizedManifold:
@@ -502,7 +511,7 @@ def fit_arrays(
             X_expr = None
             gc.collect()
         if test is not None:
-            what_found = test.look(counts, part.cell_leaf_hard, part, look, stay)
+            what_found = test.look(counts, part.cell_leaf_hard, part, look, stays=stay)
             looked_by_idx[look] = (part.cell_leaf_hard, {"state_p": what_found.p, "doubt": what_found.doubt, "expected": what_found.expected})
             if look == 0:
                 in_first = what_found
@@ -525,29 +534,38 @@ def fit_arrays(
         gc.collect()
     trees, first, stand = Forest(seen, here, cells, TREES, seed, threads), seen[0], stands[0]
 
-    # 3. One test of abundance over all trees (with hard singleton-arm abstention when p_min_att > alpha & min_arm < 2!)
+    # 3. One test of abundance over all trees (with universal contrast-leverage identifiability guard matching expression.py!)
     pinfo = exact_permutation_space_info(Xt if len(target_cols) > 1 else Xt[:, 0], batch_strata, bool(target_is_cat), sample_blocks=blocks_aligned)
     p_min_att = float(pinfo.get("p_min_attainable", 0.0))
-    _singleton_arm = False
-    if p_min_att > float(alpha):
-        # Check whether any contrasted arm/unit has < 2 independent donors (0 internal DoF -> unidentifiable arm variance!)
-        _xt_chk = Xt
-        if blocks_aligned is not None:
-            _u_b = np.unique(blocks_aligned)
-            _m_b = (blocks_aligned[:, None] == _u_b).astype(np.float64)
-            if all(np.ptp(Xt[_m_b[:, j] > 0], axis=0).max() == 0 for j in range(len(_u_b))):
-                _xt_chk = (_m_b.T @ Xt) / np.maximum(_m_b.sum(axis=0)[:, None], 1.0)
-        if _xt_chk.shape[1] == 1:
-            _uv, _uc = np.unique(np.round(_xt_chk[:, 0], 10), return_counts=True)
-            if len(_uv) >= 2 and int(_uc.min()) < 2:
-                _singleton_arm = True
-        if int(len(_xt_chk) - X0.shape[1] - _xt_chk.shape[1]) < 2:
-            _singleton_arm = True
+    _xt_chk, _x0_chk = Xt.astype(np.float64), X0.astype(np.float64)
+    if blocks_aligned is not None:
+        _u_b = np.unique(blocks_aligned)
+        _m_b = (blocks_aligned[:, None] == _u_b).astype(np.float64)
+        if all(np.ptp(Xt[_m_b[:, j] > 0], axis=0).max() == 0 for j in range(len(_u_b))):
+            _xt_chk = (_m_b.T @ _xt_chk) / np.maximum(_m_b.sum(axis=0)[:, None], 1.0)
+            _x0_chk = (_m_b.T @ _x0_chk) / np.maximum(_m_b.sum(axis=0)[:, None], 1.0)
+        else:
+            _x0_chk = np.column_stack([_x0_chk, _m_b])
+    _U0_c, _s0_c, _ = np.linalg.svd(_x0_chk, full_matrices=False)
+    _Q0_c = _U0_c[:, _s0_c > 1e-10 * (_s0_c[0] if len(_s0_c) else 1.0)]
+    _Xt_orth = _xt_chk - _Q0_c @ (_Q0_c.T @ _xt_chk)
+    _Ux_c, _sx_c, _ = np.linalg.svd(_Xt_orth, full_matrices=False)
+    _Bx_c = _Ux_c[:, _sx_c > 1e-10 * (_sx_c[0] if len(_sx_c) else 1.0)]
+    _h0_c = np.square(_Q0_c).sum(axis=1)
+    _hx_c = np.square(_Bx_c).sum(axis=1) if _Bx_c.size else np.zeros(len(_xt_chk))
+    _active_lev = (_hx_c > 1e-10) & ((1.0 - _h0_c) > 1e-10)
+    _min_res_lev = (
+        float(np.min(((1.0 - _h0_c - _hx_c) / np.maximum(1.0 - _h0_c, 1e-30))[_active_lev]))
+        if np.any(_active_lev) else 0.0
+    )
+    _eff_df = int(len(_xt_chk) - _Q0_c.shape[1] - _Bx_c.shape[1])
+    # Universal conditional FWL residual-leverage identifiability: abstain whenever any contrast-active donor/block retains < 5% residual leverage after projecting out X0 ((1 - H_total) / (1 - h0) < 0.05, equivalently h_x / (1 - h0) > 0.95) or residual df < 2.
+    _unidentifiable = (_min_res_lev < 0.05) or (_eff_df < 2)
 
-    if p_min_att > float(alpha) and _singleton_arm:
+    if _unidentifiable:
         warnings.warn(
-            f"Design has a singleton arm (0 internal degrees of freedom) and only {int(pinfo['b_orbit'])} distinct relabellings "
-            f"(p_min_attainable = {p_min_att:.3g} > alpha={float(alpha):.4g}): abstaining from differential abundance calling.",
+            f"Design has an unidentifiable high-leverage donor or singleton arm (min residual leverage={_min_res_lev:.3f} < 0.05 or residual df={_eff_df} < 2; "
+            f"p_min_attainable = {p_min_att:.3g}): abstaining from differential abundance calling.",
             UserWarning,
             stacklevel=2,
         )
@@ -567,28 +585,36 @@ def fit_arrays(
                 stacklevel=2,
             )
         da = changes(trees.trees, [t.leaf[stands[l]] for t, l in zip(trees.trees, trees.of)], np.stack([seen[l].n for l in trees.of]), X0, Xt, batch_strata, blocks_aligned, float(alpha), seed, n_draws, cells,
-                     threads, torch_dev=torch_dev)
+                     threads, torch_dev=torch_dev, look_of=trees.of)
         of_cells, told = np.zeros((len(donor), 3)), [k for k, v in enumerate(da.leaf_values) if v is not None]
         if told:
-            so_flight = 1 if (torch_dev is not None or len(donor) >= 200_000) else min(threads, 2)
-            if so_flight == 1:
-                for k in told:
-                    of_cells += trees.spread_out(k, da.leaf_values[k], torch_dev=torch_dev)[stands[trees.of[k]]]
-            else:
-                with worker_pool(so_flight) as pool:
+            so_flight = 1 if torch_dev is not None else min(threads, 4)
+            with worker_pool(so_flight) as pool:
+                if so_flight == 1:
+                    for k in told:
+                        of_cells += trees.spread_out(k, da.leaf_values[k], torch_dev=torch_dev)[stands[trees.of[k]]]
+                else:
                     for part in bounded_map(pool, so_flight, lambda k: trees.spread_out(k, da.leaf_values[k])[stands[trees.of[k]]], told):
                         of_cells += part
         of_cells /= [TREES, TREES, max(len(told), 1)]
         da_lfc, da_score, da_fdr = of_cells[:, 0], np.maximum(of_cells[:, 1], 0.0), da.p
         da_sig = da_fdr <= float(alpha)
         da_neglog10_p = -np.log10(np.minimum(da.p_value(of_cells[:, 2]), 1 / (1 + np.exp(-np.minimum(of_cells[:, 2], 700.0)))))
-    if da.reference < 0.5 and da.other is not None:
-        warnings.warn(
-            f"Compositional reference gauge is ambiguous from proportions alone: only {da.reference:.1%} (< 50%, the weighted-median breakdown point) of the reference weight supports the chosen "
-            f"zero. Against the other mode all log2 fold-changes shift by {-da.other:+.3f} (stored on result.alt_reference_lfc_shift).",
-            UserWarning,
-            stacklevel=2,
-        )
+    if da.other is not None:
+        if da.reference < 0.5:
+            warnings.warn(
+                f"Compositional reference gauge is ambiguous from proportions alone: only {da.reference:.1%} (< 50%, the weighted-median breakdown point) of the reference weight supports the chosen "
+                f"zero. Against the other mode all log2 fold-changes shift by {-da.other:+.3f} (stored on result.alt_reference_lfc_shift).",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            warnings.warn(
+                f"Compositional reference gauge is ambiguous from proportions alone: cell-mass majority and spectral-component majority disagree by {-da.other:+.3f} log2 fold-change "
+                f"(stored on result.alt_reference_lfc_shift). Supply spike-ins or absolute counts if the majority of cells may be unchanged.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     # 4. Expression
     intr_res: IntrinsicShiftResult | None = None
@@ -651,7 +677,7 @@ def fit_arrays(
         da_score=da_score,
         da_sig=da_sig,
         birth_index=first.birth[stand],
-        normal_disp=first.moved[stand],
+        normal_disp=first.moved[stand] * float(np.linalg.norm(turn[:, 0])),
         did_align=align == "auto" and M_leaves > 1 and len(np.unique(np.arange(D) if blocks_aligned is None else blocks_aligned)) > 1,
         contrast_name=contrast_label,
         calibration_regime="multires_wild_cluster_bootstrap",
@@ -673,7 +699,7 @@ def fit_arrays(
         intrinsic=intr_res,
         gene_names=np.asarray(gene_names, dtype=str) if gene_names is not None else None,
         p_min_attainable=p_min_att,
-        design_underpowered_for_alpha=p_min_att > float(alpha),
+        design_underpowered_for_alpha=bool((p_min_att > float(alpha)) or _unidentifiable),
         n_draws_used=da.draws,
         mc_se_q=float(np.sqrt(alpha * (1 - alpha) / da.draws)) if da.draws else 0.0,
         mc_se_lfdr=float(np.sqrt(alpha * (1 - alpha) / da.draws)) if da.draws else 0.0,

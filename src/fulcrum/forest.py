@@ -56,7 +56,7 @@ class Look:
         w_out[order] = w
         return cls(places_out, w_out, donor, n, depth, votes, origin, order, birth=np.zeros(len(Z)), moved=np.zeros(len(Z)))
 
-    def plant(self, weights: np.ndarray | None = None, places: np.ndarray | None = None, threads: int = 1, cells: np.ndarray | None = None) -> list[Tree]:
+    def plant(self, weights: np.ndarray | None = None, places: np.ndarray | None = None, threads: int = 1, cells: np.ndarray | None = None, phase: int = 0) -> list[Tree]:
         """Trees of the cells: one of them as they are, or one for every row of weights of the donors. places: if they are others (trees x cells x coordinates)."""
         w, X, d = self.weights[self.order], self.places[self.order] if places is None else places[:, self.order], self.donor[self.order]
         if weights is None:
@@ -64,7 +64,7 @@ class Look:
         else:
             W = w * weights[:, d]
             W, votes = W / W.sum(axis=1, keepdims=True), np.full(len(W), self.votes * EVEN / (EVEN + 1))                             # what such weights are worth (Kish)
-        trees = plant(X, W, votes, d, self.n, self.depth, threads, cells)
+        trees = plant(X, W, votes, d, self.n, self.depth, threads, cells, phase=phase)
         for tree in trees:
             leaf = np.empty_like(tree.leaf)
             leaf[self.order] = tree.leaf
@@ -168,7 +168,7 @@ class Forest:
             some, own = np.arange(l, more, L), len(look.places)
             cells = np.round(own * min(FEW / own, 1.0) ** (GOLDEN * (some + 1) % 1)).astype(np.int64)
             for s in range(0, len(some), step := max(AT_ONCE // look.places.size, 1) if L > 1 else max(AT_ONCE // max(len(look.places), 1), 1)):
-                self.trees += look.plant(weights[some[s:s + step]], None if L == 1 else np.stack([self._seen(l, t) for t in some[s:s + step]]), threads, cells[s:s + step])
+                self.trees += look.plant(weights[some[s:s + step]], None if L == 1 else np.stack([self._seen(l, t) for t in some[s:s + step]]), threads, cells[s:s + step], phase=s)
             self.of += [l] * len(some)
 
     def _seen(self, l: int, t: int) -> np.ndarray:

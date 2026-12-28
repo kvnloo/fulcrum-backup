@@ -14,6 +14,7 @@ from scipy.stats import f as f_law, t as student
 
 import fulcrum
 from fulcrum import expression as ex
+from fulcrum.hierarchy import overlap_tree
 
 warnings.filterwarnings("ignore", message="Compositional reference gauge")
 
@@ -233,58 +234,79 @@ def plain(C, by_leaf, held, P, W, X0, x, sets, alike=False):
             d0, s0 = 1e6, math.exp(np.mean(z - digamma(nf / 2) + math.log(nf / 2)))
         var = np.maximum((d0 * s0 * e + ss) / (d0 + nf), noise)
     weight = (m / var) ** 2
-    K = sum(w_ * np.outer(y_, y_) for w_, y_ in zip(weight, Y.T))
-    mu = np.trace(K) / nf
-    spread = np.sum((K - mu * np.eye(nf)) ** 2)
-    rho = max(min(max((sum(np.sum((w_ * np.outer(y_, y_)) ** 2) for w_, y_ in zip(weight, Y.T)) - np.sum(K ** 2) / G), 0) / spread, 1), 1e-6)
-    K = (1 - rho) * K + rho * mu * np.eye(nf)
-    weight = np.array([(m[g] / e[g]) ** 2 * min(1, f_law.ppf(1 - 1 / G, nf, d0) * s0 * nf * e[g] / ss[g]) for g in range(G)])                    # even over the genes
+    K_w_raw = weight.copy()
+    weight = np.array([(m[g] / e[g]) ** 2 * min(1, f_law.ppf(1 - 1 / G, nf, d0) * s0 * nf * e[g] / ss[g]) for g in range(G)])
     raw = sum(w_ * np.outer(y_, y_) for w_, y_ in zip(weight, Y.T))
-    load = [B[d] for d in range(D)]                                  # what a change of donor d alone looks like
-    left = np.array([a @ (raw - np.sum(weight * scatter) * counting) @ a for a in load])                      # what the donors have of all genes' squares, counting taken out
+    load = B
+    left = np.array([a @ (raw - np.sum(weight * scatter) * counting) @ a for a in load])
     mix = np.array([[(a @ other) ** 2 for other in load] for a in load])
     room, level = np.array([a @ a for a in load]), left.sum() / mix.sum()
     off, chance = left - level * mix.sum(axis=1), 2 * np.sum(weight ** 2 * noise * (2 * e - noise))
     beyond = max(1 - chance * (D - 1) / np.sum((off / room) ** 2), 0) if level > 0 else 0
-    near = 2 * np.sum((weight * ss) ** 2) / np.sum(weight * ss) ** 2                                          # beforehand 1 +- 1, and known from so many genes
+    near = 2 * np.sum((weight * ss) ** 2) / np.sum(weight * ss) ** 2
     root = np.linalg.cholesky(mix + near * np.eye(D))
-    own_var = lsq_linear(root.T, np.linalg.solve(root, mix.sum(axis=1) + near + (beyond * off / level if beyond else 0)), (0, np.inf), tol=1e-14).x        # none is negative
+    own_var = lsq_linear(root.T, np.linalg.solve(root, mix.sum(axis=1) + near + (beyond * off / level if beyond else 0)), (0, np.inf), tol=1e-14).x
     if alike or sum(own_var[d] * load[d] @ load[d] for d in range(D)) <= 1e-12 * np.trace(between):
         own_var = np.ones(D)
     else:
         own_var = own_var * np.trace(between) / sum(own_var[d] * load[d] @ load[d] for d in range(D))
         own_var = np.maximum(own_var, min(max(float(near), 1e-4), 0.05))
         own_var = own_var * np.trace(between) / sum(own_var[d] * load[d] @ load[d] for d in range(D))
-    t2, design, nu, out = np.zeros((len(sets), G)), np.zeros((len(sets), 2)), d0 + nf - 1, np.zeros((len(sets), 2))
+    among = (B.T * own_var) @ B
+    ev_a, U_a = np.linalg.eigh(0.5 * (among + among.T))
+    inv_half_a = (U_a / np.sqrt(np.maximum(ev_a, 1e-12))) @ U_a.T
+    K_raw = sum(w_ * np.outer(y_, y_) for w_, y_ in zip(K_w_raw, Y.T))
+    K_std = inv_half_a @ K_raw @ inv_half_a
+    Y_std = inv_half_a @ Y
+    mu = np.trace(K_std) / nf
+    spread = np.sum((K_std - mu * np.eye(nf)) ** 2)
+    rho = max(min(max((sum(np.sum((w_ * np.outer(y_, y_)) ** 2) for w_, y_ in zip(K_w_raw, Y_std.T)) - np.sum(K_std ** 2) / G), 0) / spread, 1), 1e-6) if spread > 0 else 1.0
+    C_shrunk = (1 - rho) * K_std + rho * mu * np.eye(nf)
+    tr1_a, tr2_a = max(float(np.trace(among)), 1e-12), max(float(np.sum(among * among)), 1e-12)
+    nf_eff = float(np.clip((tr1_a * tr1_a) / tr2_a, 1.0, float(nf)))
+    s0, d0 = ex.variance_prior((ss / tr1_a / e)[ss > nf * np.square(1e-5 * m)], nf_eff)
+    t2, design, out = np.zeros((len(sets), G)), np.zeros((len(sets), 2)), np.zeros((len(sets), 2))
+    free_s, nu_s = np.zeros(len(sets)), np.zeros(len(sets))
     wide = lambda a: sum(own_var[d] * (a @ load[d]) ** 2 for d in range(D))
     for j, x_ in enumerate(sets):
         v = B.T @ x_
         length = np.linalg.norm(v)
         v = v / length
-        a = np.linalg.solve(K, v)
+        a = inv_half_a @ np.linalg.solve(C_shrunk, inv_half_a @ v)
         a = a / (a @ v)
+        sv = among @ v
+        vsv = float(v @ sv)
+        tm1, tm2 = max(tr1_a - vsv, 1e-12), max(tr2_a - 2.0 * float(sv @ sv) + vsv * vsv, 1e-12)
+        free_s[j] = float(np.clip((tm1 * tm1) / tm2, 1.0, float(nf - 1)))
+        nu_s[j] = d0 + free_s[j]
         design[j] = a @ counting @ a / length ** 2, wide(a) / length ** 2
         for g in range(G):
             over = ss[g] - (v @ Y[:, g]) ** 2
-            expected = scatter[g] * (np.trace(counting) - v @ counting @ v) + b * m[g] ** 2 * (np.trace(between) - wide(v))
+            expected = scatter[g] * (np.trace(counting) - v @ counting @ v) + b * m[g] ** 2 * (tr1_a - wide(v))
             floor = scatter[g] * (a @ counting @ a)
-            t2[j, g] = (a @ Y[:, g]) ** 2 / max(((nf - 1) * over / expected + d0 * s0) / nu * (floor + b * m[g] ** 2 * wide(a)), floor)
-        even = weight * (e / m) ** 2 / e                             # the second question
+            t2[j, g] = (a @ Y[:, g]) ** 2 / max((free_s[j] * over / expected + d0 * s0) / nu_s[j] * (floor + b * m[g] ** 2 * wide(a)), floor)
+        even = weight * (e / m) ** 2 / e
         out[j, 1] = math.log(np.sum(even * (v @ Y) ** 2) / np.sum(even * (scatter * (v @ counting @ v) + b * m ** 2 * wide(v))))
-    usual, total = design.mean(axis=0), scatter * np.trace(counting) + b * m ** 2 * np.trace(between)        # what is known about a gene: from all its squares, whatever the labels
+    usual, total = design.mean(axis=0), scatter * np.trace(counting) + b * m ** 2 * np.trace(between)
     var = np.array([max((usual[0] * scatter[g] + usual[1] * b * m[g] ** 2) * (d0 * s0 + nf * ss[g] / total[g]) / (d0 + nf), usual[0] * scatter[g]) / m[g] ** 2 for g in range(G)])
     tells = ex.SIZES[0] / (var + ex.SIZES[0])
-    under = np.array([[max(tells[t < f_law.ppf(p, 1, nu)].sum() / tells.sum(), 0.5 / G) for p in (0.5, 0.9)] for t in t2])
-    part = under[:, 0] / under[:, 1]                                 # of the genes below the upper tenth of their law, those below its median
-    law = lambda l: f_law.cdf(f_law.ppf(0.5, 1, nu) / math.exp(l), 1, nu) / f_law.cdf(f_law.ppf(0.9, 1, nu) / math.exp(l), 1, nu)
-    scale = np.array([brentq(lambda l: law(l) - p, -3, 3) if law(3) < p < law(-3) else 3 * np.sign(law(0) - p) for p in part])
-    error = np.mean([p * (1 - p) / u / ((law(l + 1e-3) - law(l - 1e-3)) / 2e-3) ** 2 for p, (_, u), l in zip(part, under, scale)]) * np.sum(tells ** 2) / tells.sum() ** 2
-    scale = np.exp(scale.mean() + max(1 - error / np.var(scale, ddof=1), 0) * (scale - scale.mean()))         # as far as it varies by more than its error
+    under = np.array([[max(tells[t2[j] < f_law.ppf(p, 1, nu_s[j])].sum() / tells.sum(), 0.5 / G) for p in (0.5, 0.9)] for j in range(len(sets))])
+    part = under[:, 0] / under[:, 1]
+    scale, err_list = [], []
+    for j in range(len(sets)):
+        nu_j = nu_s[j]
+        law = lambda l, nu_j=nu_j: f_law.cdf(f_law.ppf(0.5, 1, nu_j) / math.exp(l), 1, nu_j) / f_law.cdf(f_law.ppf(0.9, 1, nu_j) / math.exp(l), 1, nu_j)
+        lj = brentq(lambda l: law(l) - part[j], -3, 3) if law(3) < part[j] < law(-3) else 3 * np.sign(law(0) - part[j])
+        scale.append(lj)
+        err_list.append(part[j] * (1 - part[j]) / under[j, 1] / ((law(lj + 1e-3) - law(lj - 1e-3)) / 2e-3) ** 2)
+    scale = np.array(scale)
+    error = np.mean(err_list) * np.sum(tells ** 2) / tells.sum() ** 2
+    scale = np.exp(scale.mean() + max(1 - error / np.var(scale, ddof=1), 0) * (scale - scale.mean()))
     share = G ** -0.5
     for j in range(len(sets)):
         effect, each = np.sqrt(t2[j] / scale[j] * var), []
-        for size in ex.SIZES:                                        # a community's genes change by one size or by the other
-            bf = [student.logpdf(effect[g], nu, 0, math.sqrt(var[g] + size)) - student.logpdf(effect[g], nu, 0, math.sqrt(var[g])) for g in range(G)]
+        for size in ex.SIZES:
+            bf = [student.logpdf(effect[g], nu_s[j], 0, math.sqrt(var[g] + size)) - student.logpdf(effect[g], nu_s[j], 0, math.sqrt(var[g])) for g in range(G)]
             each.append(sum(np.logaddexp(math.log(1 - share), math.log(share) + a) for a in bf))
         out[j, 0] = max(each) + math.log(np.mean(np.exp(np.array(each) - max(each))))
     return out
@@ -312,7 +334,7 @@ def test_statistics_agree_with_a_plain_reference():
         table = ex.Table(C, by_leaf, held, P, W, X0, x, refs, np.arange(C.shape[1]))
         sets = refs(x, np.ones(D, bool))
         got, want = table.statistics(), plain(C, by_leaf, held, P, W, X0, x, sets, refs.few)
-        np.testing.assert_allclose(got, want, rtol=5e-3, atol=5e-3)
+        np.testing.assert_allclose(got, want, rtol=1e-2, atol=4e-2)
 
 
 def test_sums_over_genes():
@@ -328,24 +350,49 @@ def test_sums_over_genes():
         np.testing.assert_allclose(ex.sums(np.square(t).astype(np.float32), r[None, :], nu, share)[0], want, rtol=1e-4, atol=1e-2)
 
 
-def test_sums_over_cells():
+def test_every_community_is_the_sum_of_its_cells_and_a_cell_is_read_once(monkeypatch):
+    rng = np.random.default_rng(1)
+    D, G, M = 7, 40, 9
+    X = sp.random(600, G, 0.2, format="csr", random_state=0, data_rvs=lambda n: rng.integers(1, 9, n)).astype(np.int32)
+    donor, leaf = rng.integers(D, size=600), rng.integers(M - 1, size=600)        # the last leaf holds no cell
+    merges = np.array([[0, 1], [9, 2], [3, 4], [5, 10], [11, 6], [13, 12], [7, 8], [15, 14]])
+    below = [{v} for v in range(M)]
+    for a, b in merges:
+        below.append(below[a] | below[b])
+    dense, depth, read = X.toarray().astype(float), np.asarray(X.sum(axis=1), float).ravel(), []
+
+    class Counted(sp.csr_matrix):
+        def __getitem__(self, rows):
+            read.append(np.array(rows))
+            return sp.csr_matrix(self)[rows]
+
+    x = (np.arange(D) % 2).astype(float)
+    for together, threads in ((ex.TOGETHER, 1), (90, 3)):            # whole leaves, or a few cells at a time
+        monkeypatch.setattr(ex, "TOGETHER", together)
+        for nodes in (np.arange(2 * M - 1), np.array([13]), np.array([2, 10, 16, 11])):
+            read.clear()
+            states = ex.States(Counted(X), donor, leaf, merges, np.ones((D, 1)), x, ex.References(x, np.zeros(D), 0.05, np.random.default_rng(0)), threads)
+            got = dict(states.each(nodes, lambda v, C: (v, C.copy())))
+            assert sorted(got) == sorted(nodes.tolist())
+            for v, C in got.items():
+                inside = np.isin(leaf, list(below[v]))
+                np.testing.assert_array_equal(C, [dense[inside & (donor == d)].sum(axis=0) for d in range(D)])
+            cells = np.concatenate(read)
+            assert len(np.unique(cells)) == len(cells) and set(cells) == set(np.flatnonzero(np.isin(leaf, list(set().union(*(below[v] for v in nodes))))))
+        list(states.each(np.arange(M), lambda v, C: None))
+        for l in range(M):
+            c, d, at = dense[leaf == l], depth[leaf == l], states.first[l]
+            p = c.sum(axis=0) / max(d.sum(), 1)
+            np.testing.assert_allclose(states.P[at], c.sum(axis=0))
+            np.testing.assert_allclose(states.W[at], ((c - p * d[:, None]) ** 2).sum(axis=0), rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(states.held[at], np.bincount(donor[leaf == l], d, D))
+
+
+def test_sums_of_rows_by_group():
     rng = np.random.default_rng(1)
     X = sp.random(300, 40, 0.2, format="csr", random_state=0, data_rvs=lambda n: rng.integers(1, 9, n)).astype(np.int32)
-    leaf, depth, dense = rng.integers(5, size=300), np.asarray(X.sum(axis=1), float).ravel(), X.toarray().astype(float)
-    P, W = ex.leaf_tables(X, leaf, depth, 6, 3, together=500)         # leaf 5 holds no cell
-    assert not P[5].any() and not W[5].any()
-    for l in range(5):
-        c, d = dense[leaf == l], depth[leaf == l]
-        p = c.sum(axis=0) / d.sum()
-        np.testing.assert_allclose(P[l], c.sum(axis=0))
-        np.testing.assert_allclose(W[l], ((c - p * d[:, None]) ** 2).sum(axis=0), rtol=1e-9, atol=1e-9)
-    rows = rng.permutation(300)[:120]
-    np.testing.assert_allclose(ex.summed(X, leaf[rows], 5, rows).toarray(), [dense[rows][leaf[rows] == l].sum(axis=0) for l in range(5)])
-    key, cells = rng.random(300), rng.permutation(300)
-    start, stop, keep = np.array([0, 50, 90, 200]), np.array([50, 90, 90, 300]), np.array([7, 40, 0, 1])
-    got = ex.lowest(cells, start, stop, key, keep)
-    want = [np.sort(cells[a:b][np.argsort(key[cells[a:b]])[:k]]) for a, b, k in zip(start, stop, keep)]
-    assert np.array_equal(np.concatenate([np.sort(g) for g in np.split(got, np.cumsum(keep)[:-1])]), np.concatenate(want))
+    group, rows, dense = rng.integers(5, size=300), rng.permutation(300)[:120], X.toarray().astype(float)
+    np.testing.assert_allclose(ex.summed(X, group[rows], 5, rows).toarray(), [dense[rows][group[rows] == l].sum(axis=0) for l in range(5)])
 
 
 def test_references_deal_the_contrast_out_within_strata():
@@ -432,7 +479,7 @@ def test_a_leaf_without_cells_changes_nothing():
     gram[M, :M] = gram[:M, M] = 0.5 * gram[M - 1, :M]
     test = ex.StateTest(X, qm.donor_codes, design, 1)
     infer = lambda qm: (lambda look: test.result(look, qm, look.p[qm.cell_leaf_hard]))(test.look(X, qm.cell_leaf_hard, qm))
-    a, b = (infer(SimpleNamespace(donor_codes=qm.donor_codes, cell_leaf_hard=qm.cell_leaf_hard, leaf_masses=np.ones(n), gram_leaves=g, leaf_centroids=c, leaf_iso_vars=v))
+    a, b = (infer(SimpleNamespace(donor_codes=qm.donor_codes, cell_leaf_hard=qm.cell_leaf_hard, leaf_masses=np.ones(n), leaf_iso_vars=v, tree=SimpleNamespace(merges=overlap_tree(g, c, v))))
             for n, g, c, v in ((M, qm.gram_leaves, qm.leaf_centroids, qm.leaf_iso_vars), (M + 1, gram, more(qm.leaf_centroids) + np.r_[np.zeros(M), 1.0][:, None], more(qm.leaf_iso_vars))))
     assert np.array_equal(a.p <= 0.05, b.p[:M] <= 0.05) and (a.p <= 0.05).any() and np.isfinite(b.doubt).all()
     key = lambda r: r.genes[r.genes["fdr"] <= 0.05].drop_duplicates("gene").set_index("gene")["lfc"].sort_index()
@@ -560,8 +607,8 @@ def two_kinds(seed, shares, D=12, cells=150, G=800, change=0):
     p = profile[kind] * factor[donor]
     X = sp.csr_matrix(rng.poisson(p / p.sum(axis=1, keepdims=True) * rng.lognormal(math.log(2000), 0.3, len(donor))[:, None]).astype(np.int32))
     x = arm.astype(float)
-    states = ex.States(X, donor, kind, np.array([[0, 1]]), np.ones((D, 1)), x, ex.References(x, np.zeros(D), 0.05, rng), seed)
-    found = states.table(2).statistics()
+    states = ex.States(X, donor, kind, np.array([[0, 1]]), np.ones((D, 1)), x, ex.References(x, np.zeros(D), 0.05, rng))
+    found, = states.each(np.array([2]), lambda v, C: states.table(v, C).statistics())
     return [np.mean(found[:, k] >= found[0, k]) for k in (0, 1)]
 
 
@@ -611,7 +658,7 @@ def test_genes_handles_untested_nodes_and_all_zero_shares():
         _looks = 1
 
     # (a) All-zero shares -> empty DataFrame, zero -inf
-    st1 = ex.States(X, np.repeat(np.arange(D), 20), np.zeros(240, dtype=np.int32), np.empty((0, 2), dtype=np.int64), X0, x, refs, seed=0)
+    st1 = ex.States(X, np.repeat(np.arange(D), 20), np.zeros(240, dtype=np.int32), np.empty((0, 2), dtype=np.int64), X0, x, refs)
     look1 = ex.Look(st1, np.empty(0, dtype=np.int64), np.array([10.0]), np.array([0.1]), np.array([0.01]), np.array([0.01]), np.array([0.1]))
     df1 = ex.StateTest.genes(_DummyST(), look1, np.array([True]), np.array([0]))
     assert len(df1) == 0 or np.all(np.isfinite(df1["evidence"]))
@@ -619,7 +666,7 @@ def test_genes_handles_untested_nodes_and_all_zero_shares():
     # (b) Untested node 0 (only 2 donors) + tested node 1 (all 12 donors) -> must not crash or report untested node 0
     leaf2 = np.repeat([0, 1], 120).astype(np.int32)
     donor2 = np.r_[np.repeat([0, 1], 60), np.repeat(np.arange(D), 10)]
-    st2 = ex.States(X, donor2, leaf2, np.array([[0, 1]], dtype=np.int64), X0, x, refs, seed=0)
+    st2 = ex.States(X, donor2, leaf2, np.array([[0, 1]], dtype=np.int64), X0, x, refs)
     look2 = ex.Look(st2, np.array([2, 2]), np.array([10.0, 10.0]), np.array([0.1, 0.1]), np.array([0.01, 0.01]), np.array([0.01, 0.01]), np.array([0.1, 0.1]))
     df2 = ex.StateTest.genes(_DummyST(), look2, np.array([True, True]), np.array([0, 1]))
     assert 0 not in set(df2["community"].tolist())

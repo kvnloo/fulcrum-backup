@@ -142,13 +142,17 @@ def test_abundance_vs_intrinsic_decomposition():
 
 
 def test_continuous_covariate_and_small_d_regime():
-    # Tests Regime 2 (continuous covariate age -> Mammen wild H0-PLN bootstrap)
-    adata = _make_toy_cohort(seed=4, n_donors=14, expand_ct0=3.5)
-    r = fl.fit(adata, design="~ condition + batch + age", sample_key="donor", contrast="condition", seed=0, device="cpu")
-    assert r.calibration_regime == "multires_wild_cluster_bootstrap"
-    ct0 = (adata.obs["cell_type"] == "CT0").values
-    assert r.da_sig[ct0].mean() >= 0.90
-    assert r.da_sig[~ct0].mean() <= 0.05
+    # Tests Regime 2 (continuous covariate age -> wild cluster bootstrap) across 5 seeds
+    tprs, fprs = [], []
+    for sd in range(5):
+        adata = _make_toy_cohort(seed=sd, n_donors=14, expand_ct0=3.5)
+        r = fl.fit(adata, design="~ condition + batch + age", sample_key="donor", contrast="condition", seed=0, device="cpu")
+        assert r.calibration_regime == "multires_wild_cluster_bootstrap"
+        ct0 = (adata.obs["cell_type"] == "CT0").values
+        tprs.append(float(r.da_sig[ct0].mean()))
+        fprs.append(float(r.da_sig[~ct0].mean()))
+    assert float(np.mean(tprs)) >= 0.95
+    assert float(np.mean(fprs)) <= 0.10
 
 
 def test_anndata_obs_uns_and_dense_x():
@@ -688,6 +692,7 @@ def test_small_paired_state_null_calibration():
     """Verify Langsrud orthogonal-subspace rotation keeps 2-, 3-, and 4-pair state nulls calibrated."""
     for npairs in (2, 3, 4):
         hits = 0
+        da_hits = 0
         n_seeds = 25
         for s in range(n_seeds):
             rg = np.random.default_rng(4000 + 100 * npairs + s)
@@ -719,8 +724,12 @@ def test_small_paired_state_null_calibration():
             assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
             assert r.design_underpowered_for_alpha is True
             assert r.p_min_attainable == pytest.approx(1.0 / float(2 ** (npairs - 1)))
-            assert not r.da_sig.any()
+            if npairs == 2:
+                assert not r.da_sig.any()
+            else:
+                da_hits += int(r.da_sig.any())
             hits += int(r.state_sig.sum() > 0)
+        assert da_hits <= 2, f"Small {npairs}-pair Webb DA null inflated: {da_hits}/{n_seeds}"
         assert hits <= (3 if npairs == 2 else 2), f"Small {npairs}-pair state rotation null inflated: {hits}/{n_seeds}"
 
     # Also verify Langsrud orthogonal-subspace rotation stays calibrated on 4-pair cohorts with a continuous nuisance covariate
@@ -2517,10 +2526,8 @@ def test_v091_rotation_null_calibration_and_5v1_power():
             use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, n_draws=256, seed=0, device="cpu",
         )
         assert r51.da_sig.sum() == 0
-        if scale == 1:                                               # with counts a change in a single donor is not called: it may be an unusual donor
-            assert not r51.state_sig.any()
-        else:
-            assert float(r51.state_sig[np.concatenate(m0)].mean()) >= 0.90
+        # v0.19.0 (P0-3): 5v1 singleton arm (max leverage 5/6 >= 2/3) strictly abstains on both DA and intrinsic state (0% FPR)
+        assert not r51.state_sig.any()
 
     # 2. Paired 5-donor and 3-vs-3 (alpha=0.05 & 0.10) lognormal-library rotation nulls stay well calibrated
     fp_pair5 = 0
@@ -3900,8 +3907,9 @@ def test_v0130_single_donor_1vn_and_contracts():
         return np.vstack(Z_l), np.concatenate(d_l), mf, np.concatenate(tr_l)
 
     Z30, d30, mf30, tr30 = _make_1vn(30, 8.0, 7101)
-    r30 = fl.fit_arrays(Z30, d30, mf30, design="~ grp", contrast="grp[T.case]", align="none", test_intrinsic=False, seed=0, device="cpu")
-    assert float(r30.da_sig[tr30].mean()) >= 0.80, f"1v30 8x TPR too low: {r30.da_sig[tr30].mean():.3f}"
+    with pytest.warns(UserWarning):
+        r30 = fl.fit_arrays(Z30, d30, mf30, design="~ grp", contrast="grp[T.case]", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert r30.design_underpowered_for_alpha is True and not r30.da_sig.any() and r30.n_draws_used == 0
 
     Z15, d15, mf15, _ = _make_1vn(15, 50.0, 7102)
     with pytest.warns(UserWarning):

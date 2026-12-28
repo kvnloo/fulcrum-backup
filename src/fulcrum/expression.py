@@ -4,8 +4,8 @@ Donors differ in expression for many reasons, and genes differ together. A chang
 counting few molecules in few cells leaves to chance.
 
 For every community of the hierarchy in which abundance is tested, too, a table of counts donors x genes:
-  1. If one side of the contrast has more cells per donor than chance would give it, or more counts, it leaves cells and molecules out at random until both sides have the same
-     distributions. The noise of few cells and of few molecules has a shape of its own, and nothing but few cells or few molecules looks like it.
+  1. If one side of the contrast has more cells per donor than chance would give it, or more counts per cell, it has left cells and molecules out at random before the cells were divided into
+     populations (depth), so that both sides have the same distributions of them. A table holds the sums of the counts of the look from which its leaves were made.
   2. Every donor is compared with what its own cells lead to expect: the profiles of the leaves they are in, in the donor's own proportions. These profiles are fitted together with what
      each donor makes more or less of, or donors with many cells in a leaf would be compared with themselves. A change of abundance is no change of state. Donors differ by factors, so they are
      compared on the scale of the logarithm, but on that of counts where counting outweighs the differences between donors. What all genes of a donor have in common is its depth.
@@ -22,9 +22,11 @@ Reference sets deal the contrast out anew among the donors that are present; in 
 function of the data and of one dealing. The evidence for a community is the mean over both questions; a gene is named by its evidence in both ways to read an effect, along K^-1 x and along x.
 """
 from __future__ import annotations
+from .depth import anew
 
 import math
 import warnings
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -35,9 +37,9 @@ from scipy.optimize import nnls
 from scipy.special import digamma, expit, fdtri, polygamma, stdtr, stdtrit
 
 from .calibration import StratifiedPermutationStream
-from .depth import alike, anew, kept, lots, mixed, totals, uniform
+from .depth import lots, totals
 from .glmm import nuisance_basis
-from .hierarchy import lone_share, overlap_tree, resolution_posterior, stopping_prior
+from .hierarchy import lone_share, resolution_posterior, stopping_prior
 from ._packed import CompactCSR, ThinnedView
 from .quantize import _cpu_worker_budget, bounded_map, worker_pool
 
@@ -195,28 +197,48 @@ class Table:
                 break
         square = lambda a, S: np.einsum("si,ij,sj->s", a, S, a, optimize=True)
         over_genes = lambda w: ((Q * w.astype(f)) @ Q.T).astype(np.float64)
-        weight = np.square(m / spread)
-        K = over_genes(weight)                                       # how the donors resemble each other, over all genes
-        mu, k2 = float(np.trace(K)) / nf, float((K * K).sum())       # shrunk towards its mean diagonal, the genes being the observations (Ledoit and Wolf 2004)
-        uneven = k2 - nf * mu * mu
-        rho = max(min(max(float(np.square(weight * ss).sum()) - k2 / G, 0.0) / uneven, 1.0) if uneven > 0 else 1.0, 1e-6)
-        E = np.linalg.solve((1 - rho) * K + rho * mu * np.eye(nf), V.T).T
-        E /= (E * V).sum(axis=1)[:, None]
-        # how much every donor varies, and what they are expected to have along a contrast. Here genes count by what is expected of their level, whatever they do themselves (a gene in which few
-        # donors vary much would count less, and those donors with it), but none more than the largest of so many genes should
+        # Estimate contrast-blind donor variances `each` & covariance `among` FIRST so Ledoit-Wolf whitens off-diagonal donor correlation without overfitting heteroscedastic donor diagonal!
         even = np.minimum(1.0, fdtri(nf, d0, 1 - 1 / G) * s0 * nf * e / np.maximum(ss, 1e-300)) / e
-        weight = even * m * m / e
+        weight_v = even * m * m / e
         if references.few:                                           # directions drawn at random stand for the contrast if donors are alike: then none has a variance of its own
             each = np.ones(D)
         else:
-            each = self.variances(over_genes(weight) - float(weight @ c) * few, B, 2 * float(np.square(weight) @ (noise * (2 * e - noise))), 2 * float(np.square(weight * ss).sum()) / float(weight @ ss) ** 2)
+            each = self.variances(over_genes(weight_v) - float(weight_v @ c) * few, B, 2 * float(np.square(weight_v) @ (noise * (2 * e - noise))), 2 * float(np.square(weight_v * ss).sum()) / float(weight_v @ ss) ** 2)
         among = (B.T * each) @ B
+        # Ledoit-Wolf shrinkage of K toward the heteroscedastic donor covariance target (mu_a * among), whitening ONLY genuine off-diagonal donor-donor correlation!
+        weight = np.square(m / spread)
+        K = over_genes(weight)
+        ev_a, U_a = np.linalg.eigh(0.5 * (among + among.T))
+        inv_half_a = (U_a / np.sqrt(np.maximum(ev_a, 1e-12))) @ U_a.T
+        K_std = inv_half_a @ K @ inv_half_a
+        mu, k2 = float(np.trace(K_std)) / nf, float((K_std * K_std).sum())
+        uneven = k2 - nf * mu * mu
+        Q_std = inv_half_a @ Q.astype(np.float64)
+        ss_std = np.square(Q_std).sum(axis=0)
+        rho = max(min(max(float(np.square(weight * ss_std).sum()) - k2 / G, 0.0) / uneven, 1.0) if uneven > 0 else 1.0, 1e-6)
+        C_shrunk = (1 - rho) * K_std + rho * mu * np.eye(nf)
+        # Apply correlation whitening in the standardized space (as rho -> 1, E -> among^-1 V / (V^T among^-1 V), contrast-blind GLS)!
+        E = (inv_half_a @ np.linalg.solve(C_shrunk, (inv_half_a @ V.T))).T
+        E /= (E * V).sum(axis=1)[:, None]
         self.whole = square(V, over_genes(even)) / square(V, float(even @ c) * few + float(even @ (b * m * m)) * among)
-        self.genes, self.sets, self.G, self.d0, self.b, self.free, self.nu = some, len(V), G, d0 * s0, b, nf - 1.0, d0 + nf - 1.0
+        # Exact Welch-Satterthwaite effective residual df per contrast set under heterogeneous donor variances `each`!
+        tr1_a = max(float(np.trace(among)), 1e-12)
+        tr2_a = max(float(np.sum(among * among)), 1e-12)
+        nf_eff = float(np.clip((tr1_a * tr1_a) / tr2_a, 1.0, float(nf)))
+        s0, d0 = variance_prior((ss / tr1_a / e)[differ], nf_eff)
+        SV = V @ among
+        vSv = np.sum(V * SV, axis=1)
+        Sv2 = np.sum(SV * SV, axis=1)
+        tm1 = np.maximum(tr1_a - vSv, 1e-12)
+        tm2 = np.maximum(tr2_a - 2.0 * Sv2 + vSv * vSv, 1e-12)
+        free_s = np.clip((tm1 * tm1) / tm2, 1.0, float(nf - 1))
+        nu_s = d0 + free_s
+        self.free_s, self.nu_s = free_s.astype(np.float64), nu_s.astype(np.float64)
+        self.genes, self.sets, self.G, self.d0, self.b, self.free, self.nu = some, len(V), G, d0 * s0, b, float(free_s[0]), float(nu_s[0])
         self.Q, self.ss, self.c, self.m, self.V, self.E = (a.astype(f) for a in (Q, ss, c, m, V, E))      # the effect is read off along K^-1 x and along x
         self.unit = f(length[0]) * self.m                            # what a change of one e-fold per unit does to a gene's mean
         varies = lambda a: np.column_stack([square(a, few), square(a, among)])                # variance of an effect per unit of either variance of a gene
-        self.beyond, self.along, self.left = varies(E).astype(f), varies(V).astype(f), (np.array([np.trace(few), nf]) - varies(V)).astype(f)
+        self.beyond, self.along, self.left = varies(E).astype(f), varies(V).astype(f), np.maximum(np.array([np.trace(few), tr1_a]) - varies(V), 1e-12).astype(f)
         # how much is known about a change of every gene, for both readings: the same for all sets, or a set that knows little, which leaves likelihood ratios near 1, would look changed beside
         # sets that know enough to rule a change out. So it is read from all squares of the gene, and from the variance of an effect averaged over the sets
         apart = np.stack([c, b * m * m])
@@ -254,8 +276,10 @@ class Table:
         ratio = np.square(plain)
         np.maximum(np.subtract(self.ss[g], ratio, out=ratio), f(0), out=ratio)                # squares that are left
         ratio /= self.left[j] @ apart                                # over their expectation
-        ratio *= f(self.free / self.nu)
-        ratio += f(self.d0 / self.nu)
+        free_j = self.free_s[j, None].astype(f)
+        nu_j = self.nu_s[j, None].astype(f)
+        ratio *= free_j / nu_j
+        ratio += f(self.d0) / nu_j
         for b, by in ((self.E[j] @ Q, self.beyond), (plain, self.along)):
             v = by[j] @ apart
             v *= ratio                                               # variance of the effect: moderated, and never less than counting alone
@@ -266,13 +290,33 @@ class Table:
         all genes of the study have somewhat larger t values than in a set that mixes the sides, and over thousands of genes that would be seen; and what donors have in common moves all genes
         of a set. A change moves some genes against the others, out of the bulk: so what is read is how many of the genes below the upper tenth of their law are below its median, every gene
         counting by what it can tell. The scale is taken out as far as it differs between the sets by more than its error (James and Stein)."""
-        tells, law = 1 - 1 / (1 + known * SIZES[0]), lambda t2: 2 * stdtr(self.nu, np.sqrt(t2)) - 1
-        middle, upper = np.square(stdtrit(self.nu, [0.75, 0.95]))
-        below = [np.maximum((t2 < np.float32(at)) @ tells.astype(np.float32) / tells.sum(), 0.5 / self.G) for at in (middle, upper)]
-        logs = np.linspace(-3, 3, 1201)                              # of the scale
-        share, expected = np.minimum(below[0] / below[1], 1.0), law(middle / np.exp(logs)) / law(upper / np.exp(logs))
-        scale = np.interp(-share, -expected, logs)
-        slope = np.interp(scale, logs, np.gradient(expected, logs))
+        tells, logs = 1 - 1 / (1 + known * SIZES[0]), np.linspace(-3, 3, 1201)
+        tells32 = (tells / tells.sum()).astype(np.float32)
+        if float(np.ptp(self.nu_s)) < 1e-3:
+            law = lambda x: 2 * stdtr(self.nu, np.sqrt(x)) - 1
+            middle, upper = np.square(stdtrit(self.nu, [0.75, 0.95]))
+            below = [np.maximum((t2 < np.float32(at)) @ tells32, 0.5 / self.G) for at in (middle, upper)]
+            share, expected = np.minimum(below[0] / below[1], 1.0), law(middle / np.exp(logs)) / law(upper / np.exp(logs))
+            scale = np.interp(-share, -expected, logs)
+            slope = np.interp(scale, logs, np.gradient(expected, logs))
+        else:
+            mid_s = np.square(stdtrit(self.nu_s, 0.75))
+            upp_s = np.square(stdtrit(self.nu_s, 0.95))
+            below = [
+                np.maximum((t2 < mid_s[:, None].astype(np.float32)) @ tells32, 0.5 / self.G),
+                np.maximum((t2 < upp_s[:, None].astype(np.float32)) @ tells32, 0.5 / self.G),
+            ]
+            share = np.minimum(below[0] / below[1], 1.0)
+            exp_logs = np.exp(-0.5 * logs)[None, :]
+            # Vectorized per-set ratio P(|T_{nu_s}| < sqrt(mid_s)*e^{-l/2}) / P(|T_{nu_s}| < sqrt(upp_s)*e^{-l/2})
+            nu_col = self.nu_s[:, None]
+            exp_mat = (2 * stdtr(nu_col, np.sqrt(mid_s)[:, None] * exp_logs) - 1) / np.maximum(2 * stdtr(nu_col, np.sqrt(upp_s)[:, None] * exp_logs) - 1, 1e-12)
+            scale = np.empty(len(self.nu_s), dtype=np.float64)
+            slope = np.empty(len(self.nu_s), dtype=np.float64)
+            for s_i in range(len(self.nu_s)):
+                em = exp_mat[s_i]
+                scale[s_i] = np.interp(-share[s_i], -em, logs)
+                slope[s_i] = np.interp(scale[s_i], logs, np.gradient(em, logs))
         error = float(np.mean(share * (1 - share) / below[1] / np.maximum(np.square(slope), 1e-12))) * float(np.square(tells).sum()) / float(tells.sum()) ** 2
         varies = float(np.var(scale, ddof=1)) if len(scale) > 1 else 0.0
         t2 *= np.exp(-scale.mean() - max(1 - error / max(varies, 1e-300), 0.0) * (scale - scale.mean()))[:, None].astype(np.float32)
@@ -289,7 +333,7 @@ class Table:
             b *= b
             np.multiply(b, v, out=t2[:, g])
         self.rescaled(t2, known)
-        each = sum(sums(t2[:, g].copy(), np.outer(SIZES, known[g]), self.nu, self.G ** -0.5) for g in parts)
+        each = sum(sums(t2[:, g].copy(), np.outer(SIZES, known[g]), self.nu_s if float(np.ptp(self.nu_s)) >= 1e-3 else self.nu, self.G ** -0.5) for g in parts)
         out[self.good, 0] = np.logaddexp.reduce(each, axis=0) - math.log(len(SIZES))
         out[self.good, 1] = np.log(self.whole)
         return out
@@ -326,7 +370,8 @@ class Table:
                 if s0 == 0:
                     b0 = b[0].copy()
                 t2 = b * b * r
-                lbf_k = log_bayes_factor(t2 / (t2 + f(self.nu)), f(1.0) + known * f(SIZES[0]), f(self.nu))
+                nu_st = self.nu_s[s0:s1, None].astype(f)
+                lbf_k = log_bayes_factor(t2 / (t2 + nu_st), f(1.0) + known * f(SIZES[0]), nu_st)
                 if k_idx == 0:
                     s[s0:s1] = lbf_k
                 else:
@@ -355,11 +400,26 @@ def log_bayes_factor(z, q, nu: float):
     return -0.5 * np.log(q) - 0.5 * (nu + 1) * np.log(1 - z * (1 - 1 / q))
 
 
-def sums(t2: np.ndarray, r: np.ndarray, nu: float, share: float) -> np.ndarray:
+def sums(t2: np.ndarray, r: np.ndarray, nu: float | np.ndarray, share: float) -> np.ndarray:
     """Sum of log(1 - share + share BF) over the genes, for every size that changes may have and every set, from squared t values (sets x genes, used up) and what is known of a change of every
-    gene, r: its variance over that of its estimate (sizes x genes). That is a smooth function of z = t^2 / (nu + t^2), other than for the few genes far out: a polynomial in z, so the sums over
-    genes are products of matrices."""
-    f, q, top = np.float32, 1 + r, NEAR ** 2 / (nu + NEAR ** 2)
+    gene, r: its variance over that of its estimate (sizes x genes). Supports scalar or per-set Welch-Satterthwaite residual df `nu`."""
+    if isinstance(nu, np.ndarray) and nu.ndim == 1:
+        nu_arr = np.asarray(nu, dtype=np.float64)
+        if float(np.ptp(nu_arr)) < 1e-3:
+            nu = float(nu_arr[0])
+        else:
+            # Exact per-set Welch-Satterthwaite df evaluation (vectorized over sizes, sets, genes!)
+            q = (1.0 + r).astype(np.float64)
+            nu_c = nu_arr[:, None]
+            z = t2.astype(np.float64) / (t2.astype(np.float64) + nu_c)
+            l_ratio = math.log(share / (1.0 - share))
+            l_stay = math.log1p(-share)
+            out = np.empty((len(r), len(t2)), dtype=np.float64)
+            for k_sz in range(len(r)):
+                y = log_bayes_factor(z, q[k_sz][None, :], nu_c) + l_ratio
+                out[k_sz] = (np.maximum(y, 0.0) + np.log1p(np.exp(-np.abs(y))) + l_stay).sum(axis=1)
+            return out
+    f, q, top = np.float32, 1 + r, NEAR ** 2 / (float(nu) + NEAR ** 2)
 
     def each(z, q):
         y = log_bayes_factor(z, q, nu) + math.log(share / (1 - share))
@@ -384,55 +444,6 @@ def sums(t2: np.ndarray, r: np.ndarray, nu: float, share: float) -> np.ndarray:
     return out
 
 
-def leaf_tables(X, leaf: np.ndarray, depth: np.ndarray, M: int, threads: int = 1, together: int = 2 ** 21) -> tuple[np.ndarray, np.ndarray]:
-    """Per leaf and gene: counts P and squared deviations W of the cells from the leaf's profile (chunked CSR-SpMM for bounded RAM)."""
-    P, W, cross, cells = np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1])), np.argsort(leaf, kind="stable")
-    begin = np.concatenate([[0], np.cumsum(np.bincount(leaf, minlength=M))])
-    cell_nnz = np.diff(X.indptr)[cells]
-    cum_nnz = np.concatenate([[0], np.cumsum(cell_nnz)])
-    stored = cum_nnz[begin]
-
-    def some(a, b):
-        # Process leaves [a, b) in sub-windows of <= together nonzeros so oversized leaves never blow up RAM!
-        if b - a == 1 and int(stored[b] - stored[a]) > together:
-            lo, hi = int(begin[a]), int(begin[b])
-            p_acc = np.zeros(X.shape[1], dtype=np.float64)
-            c_acc = np.zeros(X.shape[1], dtype=np.float64)
-            w_acc = np.zeros(X.shape[1], dtype=np.float64)
-            pos = lo
-            while pos < hi:
-                nxt = int(np.searchsorted(cum_nnz, cum_nnz[pos] + together, side="right")) - 1
-                nxt = min(max(nxt, pos + 1), hi)
-                rows = cells[pos:nxt]
-                part = X[rows].astype(np.float64)
-                p_acc += np.asarray(part.sum(axis=0)).ravel()
-                c_acc += np.asarray(depth[rows] @ part).ravel()
-                part.data **= 2
-                w_acc += np.asarray(part.sum(axis=0)).ravel()
-                pos = nxt
-            P[a], cross[a], W[a] = p_acc, c_acc, w_acc
-            return
-        rows = cells[begin[a]:begin[b]]
-        part = X[rows].astype(np.float64)
-        pick = lambda weight: sp.csr_matrix((weight, np.arange(len(rows)), begin[a:b + 1] - begin[a]), shape=(b - a, len(rows)))
-        P[a:b], cross[a:b] = (pick(np.ones(len(rows))) @ part).toarray(), (pick(depth[rows]) @ part).toarray()
-        part.data **= 2
-        W[a:b] = (pick(np.ones(len(rows))) @ part).toarray()
-
-    edge = [0]
-    while edge[-1] < M:                                              # so many counts at a time, but whole leaves
-        edge.append(max(int(np.searchsorted(stored, stored[edge[-1]] + together, side="right")) - 1, edge[-1] + 1))
-    with worker_pool(threads) as pool:
-        list(pool.map(some, edge[:-1], edge[1:]))
-    p = P / np.maximum(P.sum(axis=1), 1e-300)[:, None]
-    return P, np.maximum(W - 2 * p * cross + p * p * np.bincount(leaf, depth ** 2, M)[:, None], 0.0)
-
-
-def lowest(cells: np.ndarray, start: np.ndarray, stop: np.ndarray, key: np.ndarray, keep: np.ndarray) -> np.ndarray:
-    """Of every donor d the keep[d] cells with the lowest keys among cells[start[d]:stop[d]], one donor after the other."""
-    return np.concatenate([cells[a:b] if k >= b - a else cells[a:b][np.argpartition(key[cells[a:b]], k - 1)[:k]] if k > 0 else cells[:0] for a, b, k in zip(start, stop, keep)])
-
-
 def summed(X, group: np.ndarray, groups: int, rows: np.ndarray | None = None, presorted: bool = False):
     """Sums of the rows of X (or of those listed), group by group; sparse."""
     rows = np.arange(X.shape[0]) if rows is None else rows
@@ -446,180 +457,106 @@ def summed(X, group: np.ndarray, groups: int, rows: np.ndarray | None = None, pr
 
 class States:
     """The communities of a hierarchy of leaves (leaves first, then merges[t] joined as node M + t, the root left out) for one contrast x between donors, and its reference sets.
-    X: counts, cells x genes, CSR. donor, leaf: of every cell. stays: which cells the leaves were made from (a mask, or all). seed, look: they decide what is left out where the sides of the
-    contrast are brought to the same numbers of cells and molecules."""
+    X: counts, cells x genes. donor, leaf: of every cell."""
 
-    def __init__(self, X, donor: np.ndarray, leaf: np.ndarray, merges: np.ndarray, X0: np.ndarray, x: np.ndarray, references: References, seed: int, look: int = 0, threads: int = 1, stays=slice(None)):
+    def __init__(self, X, donor: np.ndarray, leaf: np.ndarray, merges: np.ndarray, X0: np.ndarray, x: np.ndarray, references: References, threads: int = 1, stays=slice(None)):
         D, M = len(x), len(merges) + 1
-        self.X, self.X0, self.x, self.merges, self.threads = X, X0, x, merges, threads
+        self.X, self.X0, self.x, self.donor, self.merges, self.threads = X, X0, x, donor, merges, threads
         self.depth = totals(X)
         self.count, self.first = np.ones(2 * M - 1, dtype=np.int64), np.zeros(2 * M - 1, dtype=np.int64)
         for t, (a, b) in enumerate(merges, start=M):
             self.count[t] = self.count[a] + self.count[b]
-        for t in range(2 * M - 2, M - 1, -1):                        # leaves in the order of the tree: the leaves of a community, and its cells in every donor, are one stretch
+        for t in range(2 * M - 2, M - 1, -1):                        # leaves in the order of the tree: the leaves of a community are one stretch
             a, b = merges[t - M]
             self.first[a], self.first[b] = self.first[t], self.first[t] + self.count[a]
-        self.place = self.first[leaf]
-        code, among = np.where(self.depth > 0, donor.astype(np.int64) * M + self.place, D * M), np.full(len(donor), D * M)            # an empty cell is none
-        among[stays] = code[stays]
+        place = self.first[leaf]
+        keep = np.arange(len(donor), dtype=np.int64) if isinstance(stays, slice) else np.flatnonzero(stays).astype(np.int64)
+        place_k, donor_k = place[keep], donor[keep]
+        self.cells = keep[np.lexsort((donor_k, place_k))]
+        self.begin = np.concatenate([[0], np.cumsum(np.bincount(place_k, minlength=M))])
+        self.held = np.bincount(place_k * D + donor_k, self.depth[keep], M * D).reshape(M, D)        # molecules of every donor in every leaf (strictly equalized stay cells!)
+        self.P, self.W = np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1]))
+        self.references, self.sets, self.genes = references, len(references.numbers), X.genes if isinstance(X, ThinnedView) else lots(X, threads)[1]
 
-        def sort(code):
-            edge = np.concatenate([[0], np.cumsum(np.bincount(code, minlength=D * M)[:D * M])])
-            return np.argsort(code, kind="stable"), np.column_stack([edge[:-1].reshape(D, M), edge[M::M]])
-        self.cells = {True: sort(among), False: sort(code)}          # fair or not, see table
-        self.P, self.W = leaf_tables(X, self.place, self.depth, M, threads)
-        self.references, self.sets = references, len(references.numbers)
-        cells, self.genes = lots(X, threads)
-        self.key = anew(cells, seed, look)
-        self._row_nnz = np.diff(X.indptr)
+    def pieces(self, leaves):
+        """The cells of these leaves, one leaf after the other, so many counts at a time; and whether they are the last of their leaf."""
+        for l in leaves:
+            cells, last, a = self.cells[self.begin[l]:self.begin[l + 1]], False, 0
+            end = np.concatenate([[0], np.cumsum(self.X.indptr[cells + 1] - self.X.indptr[cells])])
+            while not last:
+                b = min(max(int(np.searchsorted(end, end[a] + TOGETHER, side="right")) - 1, a + 1), len(cells))
+                last = b == len(cells)
+                yield cells[a:b], last
+                a = b
 
-    def table(self, v: int, fair: bool = True, references: References | None = None) -> Table:
-        """The counts of community v; fair: of the cells that the leaves were made from, after both sides of the contrast have been brought to the same distributions of cells and counts per
-        donor; else of all."""
-        first, L, D, G = int(self.first[v]), int(self.count[v]), len(self.x), self.X.shape[1]
-        cells, edge = self.cells[fair]
-        start, stop = edge[:, first], edge[:, first + L]
-        keep, here, share = stop - start, stop > start, np.ones(D)
-        if fair:
-            keep[here] = np.clip(np.rint(alike(keep[here], self.x[here], self.X0[here])), 1, keep[here]).astype(np.int64)
-        rows, who = lowest(cells, start, stop, self.key, keep), np.repeat(np.arange(D), keep)
-        if fair:                                                     # molecules
-            T = np.bincount(who, self.depth[rows], D)
-            some = T > 0
-            share[some] = np.minimum(alike(T[some], self.x[some], self.X0[some]) / T[some], 1.0)
-        C, where = np.zeros((D, G)), self.place[rows] - first
-        win_cap = 2 ** 21
-        row_nnz = self._row_nnz
-        if not fair:
-            # Unthinned full-community fast path (genes()): profile == self.P[first:first+L], stream donor sums directly into C!
-            profile = self.P[first : first + L].astype(np.float32)
-            held = np.bincount(where * D + who, self.depth[rows], L * D).reshape(L, D)
-            if len(rows) > 0:
-                c_nnz = row_nnz[rows]
-                cum = np.concatenate([[0], np.cumsum(c_nnz)])
-                pos = 0
-                n_r = len(rows)
-                while pos < n_r:
-                    nxt = int(np.searchsorted(cum, cum[pos] + win_cap, side="right")) - 1
-                    nxt = min(max(nxt, pos + 1), n_r)
-                    Y = summed(self.X, who[pos:nxt], D, rows[pos:nxt], presorted=True)
-                    Y.data = Y.data.astype(np.float64, copy=False)
-                    for d_i in np.flatnonzero(np.diff(Y.indptr) > 0):
-                        y0, y1 = int(Y.indptr[d_i]), int(Y.indptr[d_i + 1])
-                        C[d_i, Y.indices[y0:y1]] += Y.data[y0:y1]
-                    pos = nxt
-            leaves = slice(first, first + L)
-            return Table(C, profile, held, self.P[leaves].sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
+    def read(self, piece: tuple) -> tuple:
+        """Sums over some cells, per gene: of every donor, of all of them times their depth, and of the squares."""
+        cells, last = piece
+        part = self.X[cells].astype(np.float64)
+        of_donors, cross = summed(part, self.donor[cells], len(self.x)).tocoo(), self.depth[cells] @ part
+        part.data **= 2
+        return of_donors, cross, np.asarray(part.sum(axis=0)).ravel(), last
 
-        profile, held = np.zeros((L, G), dtype=np.float32), np.zeros((L, D))
-        thin_any = share.min() < 1.0
-        for a in range(0, L, 8):                                     # so many leaves at a time: windowed <= 2^21 nnz, direct into C!
-            now, l = (where >= a) & (where < a + 8), min(8, L - a)
-            r_now = rows[now]
-            if len(r_now) == 0:
-                continue
-            both = (where[now] - a) * D + who[now]
-            ord_b = np.argsort(both, kind="stable")
-            b_sorted = both[ord_b]
-            r_sorted = r_now[ord_b]
-            g_counts = np.bincount(b_sorted, minlength=l * D)
-            g_starts = np.concatenate([[0], np.cumsum(g_counts)])
-            active_g = np.flatnonzero(g_counts > 0)
-            if len(active_g) == 0:
-                continue
-            cell_nnz = row_nnz[r_sorted]
-            cum_nnz = np.concatenate([[0], np.cumsum(cell_nnz)])
-            g_nnz = cum_nnz[g_starts[active_g + 1]] - cum_nnz[g_starts[active_g]]
-            block_P = np.zeros((l, G), dtype=np.float64)
+    def of_leaf(self, l: int, some) -> np.ndarray:
+        """The counts of a leaf, donors x genes, from what was read of its cells. Its counts per gene, and the squared deviations of its cells from its profile, are written to P and W."""
+        C, cross, square, last = np.zeros((len(self.x), self.X.shape[1])), 0.0, 0.0, False
+        while not last:
+            of_donors, c, s, last = next(some)
+            C[of_donors.row, of_donors.col] += of_donors.data
+            cross, square = cross + c, square + s
+        self.P[l] = total = C.sum(axis=0)
+        p = total / max(total.sum(), 1e-300)
+        self.W[l] = np.maximum(square - 2 * p * cross + p * p * np.square(self.depth[self.cells[self.begin[l]:self.begin[l + 1]]]).sum(), 0.0)
+        return C
 
-            p_idx = 0
-            n_act = len(active_g)
-            while p_idx < n_act:
-                w_end = p_idx + 1
-                w_sum = int(g_nnz[p_idx])
-                while w_end < n_act and w_sum + int(g_nnz[w_end]) <= win_cap:
-                    w_sum += int(g_nnz[w_end])
-                    w_end += 1
-                wg = active_g[p_idx:w_end]
-                p_idx = w_end
+    def each(self, nodes: np.ndarray, work, most: int | None = None):
+        """work(v, table) of all these communities, not in their order: a cell is read once, for its leaf, and the counts of every other community are the sum of those of its two parts, the part
+        that needs more room first. most: so many matrices of donors x genes that wait for a thread, and results that wait for the caller, at the most."""
+        M, wanted, inside, need = len(self.merges) + 1, np.zeros(len(self.count), dtype=bool), np.zeros(len(self.count), dtype=bool), np.ones(len(self.count), dtype=np.int64)
+        wanted[nodes] = True
+        for v in range(len(need) - 1, M - 1, -1):
+            inside[self.merges[v - M]] = inside[v] or wanted[v]
+        for v in range(M, len(need)):
+            a, b = need[self.merges[v - M]]
+            need[v] = max(a, b) + (a == b)
+        order, open_ = [], np.flatnonzero(wanted & ~inside).tolist()
+        while open_:
+            order.append(v := open_.pop())
+            if v >= M:
+                a, b = self.merges[v - M].tolist()
+                open_ += [a, b] if need[a] >= need[b] else [b, a]
+        order.reverse()                                              # both parts before the whole
+        most = max(1, min(self.threads, 2 ** 26 // max(len(self.x) * self.X.shape[1], 1)) if most is None else most)
+        with worker_pool(self.threads) as pool:
+            parts, waiting, some = [], deque(), bounded_map(pool, self.threads, self.read, self.pieces(self.first[v] for v in order if v < M))
+            for v in order:
+                C = self.of_leaf(self.first[v], some) if v < M else parts.pop() + parts.pop()
+                if inside[v]:
+                    parts.append(C)
+                if wanted[v]:
+                    if len(waiting) == most:
+                        yield waiting.popleft().result()
+                    waiting.append(pool.submit(work, v, C))
+            while waiting:
+                yield waiting.popleft().result()
 
-                if len(wg) == 1 and w_sum > win_cap:
-                    gid = int(wg[0])
-                    lo, hi = int(g_starts[gid]), int(g_starts[gid + 1])
-                    lf_loc, dn_loc = divmod(gid, D)
-                    acc = np.zeros(G, dtype=np.float64)
-                    pos = lo
-                    while pos < hi:
-                        nxt = int(np.searchsorted(cum_nnz, cum_nnz[pos] + win_cap, side="right")) - 1
-                        nxt = min(max(nxt, pos + 1), hi)
-                        sub = self.X[r_sorted[pos:nxt]].astype(np.float64)
-                        acc += np.asarray(sub.sum(axis=0)).ravel()
-                        pos = nxt
-                    nz_c = np.flatnonzero(acc)
-                    if len(nz_c) > 0:
-                        vals = acc[nz_c]
-                        if thin_any and share[dn_loc] < 1.0 - 1e-9:
-                            num_g = np.sum(self.key[r_sorted[lo:hi]], dtype=np.uint64)
-                            h_g = mixed(np.array([num_g], dtype=np.uint64))[0]
-                            vals = kept(vals, np.full(len(nz_c), share[dn_loc]), uniform(h_g, self.genes[nz_c]))
-                        held[a + lf_loc, dn_loc] = float(vals.sum())
-                        C[dn_loc, nz_c] += vals
-                        block_P[lf_loc, nz_c] += vals
-                    continue
-
-                s_lo, s_hi = int(g_starts[wg[0]]), int(g_starts[wg[-1] + 1])
-                if len(wg) == (int(wg[-1]) - int(wg[0]) + 1):
-                    w_rows = r_sorted[s_lo:s_hi]
-                    w_grp = b_sorted[s_lo:s_hi] - int(wg[0])
-                    n_wg = len(wg)
-                    wg_ids = wg
-                else:
-                    parts_r = [r_sorted[g_starts[g]:g_starts[g + 1]] for g in wg]
-                    w_rows = np.concatenate(parts_r)
-                    w_grp = np.repeat(np.arange(len(wg), dtype=np.int64), g_counts[wg])
-                    n_wg = len(wg)
-                    wg_ids = wg
-                Y = summed(self.X, w_grp, n_wg, w_rows, presorted=True)
-                Y.data = Y.data.astype(np.float64)
-                if thin_any:
-                    numbers = np.zeros(n_wg, dtype=np.uint64)
-                    np.add.at(numbers, w_grp, self.key[w_rows])
-                    row_i = np.repeat(np.arange(n_wg), np.diff(Y.indptr))
-                    p_w = share[wg_ids % D][row_i]
-                    cut = np.flatnonzero(p_w < 1.0 - 1e-9)
-                    if len(cut) > 0:
-                        Y.data[cut] = kept(Y.data[cut], p_w[cut], uniform(mixed(numbers)[row_i[cut]], self.genes[Y.indices[cut]]))
-                rs_y = np.asarray(Y.sum(axis=1)).ravel()
-                lf_ids, dn_ids = np.divmod(wg_ids, D)
-                held[a + lf_ids, dn_ids] = rs_y
-                if Y.nnz > 0:
-                    yc = summed(Y, dn_ids, D)
-                    for d_i in np.flatnonzero(np.diff(yc.indptr) > 0):
-                        y0, y1 = int(yc.indptr[d_i]), int(yc.indptr[d_i + 1])
-                        C[d_i, yc.indices[y0:y1]] += yc.data[y0:y1]
-                    yp = summed(Y, lf_ids, l)
-                    for l_i in np.flatnonzero(np.diff(yp.indptr) > 0):
-                        y0, y1 = int(yp.indptr[l_i]), int(yp.indptr[l_i + 1])
-                        block_P[l_i, yp.indices[y0:y1]] += yp.data[y0:y1]
-            profile[a:a + l] = block_P.astype(np.float32)
-        leaves = slice(first, first + L)
-        return Table(C, profile, held, self.P[leaves].sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
+    def table(self, v: int, C: np.ndarray, references: References | None = None) -> Table:
+        """Community v, whose counts are C."""
+        leaves = slice(int(self.first[v]), int(self.first[v] + self.count[v]))
+        P = self.P[leaves]
+        return Table(C, P.astype(np.float32), self.held[leaves], P.sum(axis=0), self.W[leaves].sum(axis=0), self.X0, self.x, self.references if references is None else references, self.genes)
 
     def statistics(self) -> tuple[np.ndarray, np.ndarray]:
         """(1 + sets, nodes, questions), the study first, NaN where a community, or a set in it, cannot be tested; and the size of the change in every community of the study."""
         nodes = max(2 * len(self.merges), 1)
         out, size = np.full((1 + self.sets, nodes, 2), np.nan), np.zeros(nodes)
 
-        def one(v):
-            t = self.table(v)
+        def one(v, C):
+            t = self.table(v, C)
             if t.sets:
                 out[:, v], size[v] = t.statistics(), t.size()
-
-        # Memory-budget concurrent Table builders (<= 512 MB live dense tables -> full threads on medium cohorts, bounded HWM on 1.26M!)
-        _live_s = max(1, min(self.threads, (512 * 1024 * 1024) // max(len(self.x) * self.X.shape[1] * 8, 1)))
-        with worker_pool(_live_s) as pool:
-            for _ in bounded_map(pool, _live_s, one, range(nodes)):
-                pass
+        for _ in self.each(np.arange(nodes), one):
+            pass
         return out, size
 
 
@@ -833,14 +770,29 @@ class StateTest:
                           "rotations of what the design leaves of the donors, which takes donors to be alike and their differences to be normally distributed.", UserWarning, stacklevel=3)
 
     def look(self, counts, leaf: np.ndarray, qm, number: int = 0, stays=slice(None)) -> Look:
-        """leaf: of every cell of counts, the hierarchy of the leaves: that of qm. stays: the cells from which the leaves were made."""
+        """leaf: of every cell of counts, the hierarchy of the leaves: that of qm."""
         M, merges, parent, stop = len(qm.leaf_masses), np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64), None
+        connected = None
         if M > 1:
-            merges = overlap_tree(np.asarray(qm.gram_leaves, dtype=np.float64), np.asarray(qm.leaf_centroids, dtype=np.float64), np.asarray(qm.leaf_iso_vars, dtype=np.float64))
+            merges = qm.tree.merges
             parent, stop = stopping_prior(merges)
-        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], self.seed, number, _cpu_worker_budget(), stays)
+            # Zero-overlap island disconnection: never stop/pool state evidence across spectrally disconnected islands (G[A, B].sum() == 0)!
+            G_ov = getattr(qm.tree, "overlap", None)
+            if G_ov is not None and G_ov.shape == (M, M):
+                connected = np.ones(len(stop), dtype=bool)
+                members = [[i] for i in range(M)]
+                for t_i, (a, b) in enumerate(merges, start=M):
+                    ma, mb = members[int(a)], members[int(b)]
+                    if float(G_ov[np.ix_(ma, mb)].sum()) <= 0.0:
+                        if t_i < len(stop):
+                            stop[t_i] = 0.0
+                            connected[t_i] = False
+                    members.append(ma + mb)
+        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], _cpu_worker_budget(), stays=stays)
         T, size = states.statistics()
         lbf = evidence(T, merges)
+        if connected is not None:
+            lbf[:, ~connected] = 0.0
         if M == 1:                                                   # one population
             doubt = expit(-lbf)
             expected, as_it = size * (1 - doubt), doubt
@@ -904,16 +856,14 @@ class StateTest:
         )
         gene_sets = len(gene_refs.numbers)
 
-        def judged(i, every):
-            t = states.table(nodes[i], fair=False, references=gene_refs)
-            return i, t.genes, *(t.likelihood(every) if t.sets else (None, None))
+        def results(which, every, most=None):
+            """Of these communities: their genes, and the likelihood ratios of them."""
+            number = dict(zip(nodes[which].tolist(), np.asarray(which).tolist()))
 
-        def results(which, every, live: int | None = None):
-            cap = states.threads if live is None else max(1, min(states.threads, int(live)))
-            with worker_pool(cap) as pool:
-                for r in bounded_map(pool, cap, lambda i: judged(i, every), which):
-                    if r[3] is not None:
-                        yield r
+            def judged(v, C):
+                t = states.table(v, C, gene_refs)
+                return number[v], t.genes, *(t.likelihood(every) if t.sets else (None, None))
+            yield from (r for r in states.each(nodes[which], judged, most) if r[3] is not None)
 
         for i, g, b, s in results(np.arange(len(nodes)), False):
             lfc[i, g], alone[i, g], tested[i, g] = b, s[0], True
@@ -934,7 +884,7 @@ class StateTest:
         odds, best, at = (np.zeros((1 + gene_sets, len(some)), dtype=a) for a in (np.float32, np.float32, np.int16))
         # Memory-budget concurrent every=True contrast tensors (~256 MB cap -> parallel on medium cohorts, bounded on 1.26M!)
         _live_g = max(1, min(states.threads, (256 * 1024 * 1024) // max((1 + gene_sets) * len(some) * 4, 1)))
-        for i, g, _, s in results(keep, True, live=_live_g):
+        for i, g, _, s in results(keep, True, _live_g):
             k = pos[int(i)]
             part, j = share[k] * np.exp(np.minimum(s, 60)), np.searchsorted(some, g)
             odds += share[k]

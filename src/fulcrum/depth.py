@@ -235,12 +235,53 @@ def within_blocks(x: np.ndarray, X0: np.ndarray, blocks: np.ndarray | None) -> n
     return X0 if all(np.ptp(x[m > 0], axis=0).max() == 0 for m in member.T) else np.column_stack([X0, member])
 
 
+def _wmed_1d(vals: np.ndarray, w: np.ndarray) -> float:
+    ok = w > 0
+    if not ok.any():
+        return 0.0
+    v, wt = vals[ok], w[ok]
+    ord_ = np.argsort(v, kind="stable")
+    v, wt = v[ord_], wt[ord_]
+    cw = np.cumsum(wt)
+    half = 0.5 * cw[-1]
+    i_lo = int(np.searchsorted(cw, half, side="left"))
+    i_hi = int(np.searchsorted(cw, half, side="right"))
+    return 0.5 * (float(v[min(i_lo, len(v) - 1)]) + float(v[min(i_hi, len(v) - 1)]))
+
+
 def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: int) -> np.ndarray:
-    """a of y = a[donor] + b[kind] over the cells, least squares, mean 0."""
-    n = np.bincount(donor.astype(np.int64) * M + kind, minlength=D * M).reshape(D, M).astype(np.float64)
+    """a of y = a[donor] + b[kind] over the cells, mean 0. Uses robust cell-weighted median across populations when M >= 3 so cell-type-specific RNA activation in a minority of populations is not mistaken for global sequencing depth."""
+    code = donor.astype(np.int64) * M + kind
+    n = np.bincount(code, minlength=D * M).reshape(D, M).astype(np.float64)
     share = n / np.maximum(n.sum(axis=0), 1.0)
     a = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, np.bincount(donor, y, D) - share @ np.bincount(kind, y, M), rcond=1e-10)[0]
-    return a - a.mean()
+    a = a - a.mean()
+    if M >= 3:
+        ym = np.bincount(code, weights=y, minlength=D * M).reshape(D, M) / np.maximum(n, 1.0)
+        b = np.zeros(M, dtype=np.float64)
+        for _ in range(15):
+            prev = a.copy()
+            for m_i in range(M):
+                b[m_i] = _wmed_1d(ym[:, m_i] - a, n[:, m_i])
+            for d_i in range(D):
+                a[d_i] = _wmed_1d(ym[d_i] - b, n[d_i])
+            a -= a.mean()
+            if float(np.abs(a - prev).max()) < 1e-5:
+                break
+        # Median-initialized Cauchy IRLS refinement: retains breakdown against 1-of-3 activated clusters (Case A)
+        # while recovering full Gaussian efficiency on homogeneous global depth shifts (sizes1)!
+        ok_dm = n > 0
+        for _ in range(10):
+            prev = a.copy()
+            res = ym - a[:, None] - b[None, :]
+            s_mad = max(float(np.median(np.abs(res[ok_dm]))) * 1.4826, 0.05) if ok_dm.any() else 0.05
+            w_dm = np.where(ok_dm, n / (1.0 + np.square(res / s_mad)), 0.0)
+            b = np.sum(w_dm * (ym - a[:, None]), axis=0) / np.maximum(np.sum(w_dm, axis=0), 1e-12)
+            a = np.sum(w_dm * (ym - b[None, :]), axis=1) / np.maximum(np.sum(w_dm, axis=1), 1e-12)
+            a -= a.mean()
+            if float(np.abs(a - prev).max()) < 1e-5:
+                break
+    return a
 
 
 def means(A: np.ndarray, group: np.ndarray, groups: int, weight: np.ndarray | None = None) -> np.ndarray:
@@ -678,10 +719,13 @@ def downhill(left, at: float, wide: float, exact: float) -> float:
 
 def best_scale(X, Z: np.ndarray, donor: np.ndarray, D: int, test: np.ndarray, exact: float, threads: int) -> tuple[float, float]:
     A = (Z - means(Z, donor, D)[donor]).astype(np.float64)
+    if float(np.square(A).sum()) <= 1e-30:
+        return float(totals(X).sum()) / X.shape[0], 0.0
     Z = Z @ np.linalg.eigh(A.T @ A)[1][:, -8:]
     start = float(totals(X).sum()) / X.shape[0]
-    left = lru_cache(maxsize=None)(lambda k, power: 1 - encoder(Logs(X, start * 4.0 ** k, threads, True, power), Z, donor, D, test, exact, 0.9)[1])
-    k, power = min(((downhill(lambda k: left(k, power), 0.0, 1.0, exact), power) for power in (0.0, 0.5, 1.0)), key=lambda at: left(*at))
+    tol = min(exact, 1e-6)
+    left = lru_cache(maxsize=None)(lambda k, power: 1 - encoder(Logs(X, start * 4.0 ** k, threads, True, power), Z, donor, D, test, tol, 0.99)[1])
+    k, power = min(((downhill(lambda k: left(k, power), 0.0, 1.0, tol), power) for power in (0.0, 0.5, 1.0)), key=lambda at: left(*at))
     for _ in range(ROUNDS):
         before, power = power, round(16 * downhill(lambda p: left(k, p), power, 0.5, exact)) / 16
         if power == before:
@@ -722,6 +766,7 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         Y = X[at][:, columns]
         Y.sort_indices()
         return Y, Z[at], donor[at], D, np.arange(len(at)) % 10 == 5, 1 / N
+    _s_at = order[np.linspace(0, N - 1, min(N, FEW)).astype(np.int64)]
     scale, power = best_scale(*some(FEW), threads)
     Y, *of_cells = some(ENOUGH)
     Y = Logs(Y, scale, threads, True, power)
@@ -800,7 +845,8 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     z_mode = float(np.sqrt(2.0 * np.log(max(w_keep.shape[1], 2))))
     z_ext = z_mode + 2.0 / z_mode
     fence = np.exp(q_lo - max(z_ext - z_lo, 0.0) / (z_lo - z_hi) * (q_hi - q_lo))
-    least = np.maximum(w_keep.min(axis=1), fence)[:, None]
+    _q_deep = np.percentile(rich[:, ~keeps[donor]], SHALLOW, axis=1) if (~keeps[donor]).any() else w_keep.min(axis=1)
+    least = np.minimum(np.maximum(w_keep.min(axis=1), fence), _q_deep)[:, None]
     with np.errstate(divide="ignore", invalid="ignore"):
         fade = np.where(keeps[donor], 0.0, np.log(some / rich) / log[donor])
     effect = lambda log, stays: donor_effect((level + log[donor])[stays], donor[stays], kind[stays], D, M)
@@ -826,14 +872,14 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
                 places = None
             else:
                 places, _, h_use = with_fewer(share_cell, number, False, "looks")
-            stays = (h_use >= least).all(axis=0)
+            stays = (h_use >= least).all(axis=0) | (rich < least).any(axis=0)
             stays |= np.bincount(donor[stays], minlength=D)[donor] == 0
             rt = np.where(stays, h_use[0], 0.0)
             return places, ThinnedView(X, share_cell, anew_cells, genes, number, stays, rt), stays
         places, counts, held = with_fewer(share_cell, number, counted, "looks")
         if not counted and use_compact:
             cached_held[number] = held
-        stays = (held >= least).all(axis=0)
+        stays = (held >= least).all(axis=0) | (rich < least).any(axis=0)
         stays |= np.bincount(donor[stays], minlength=D)[donor] == 0
         if counted and counts is not None:
             if isinstance(counts, CompactCSR):

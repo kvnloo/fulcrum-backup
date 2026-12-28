@@ -1546,6 +1546,33 @@ def test_intrinsic_state_shift(
         if len(sx) < q or float(sx[-1]) < 1e-8:
             return None
         U_xp = Ux[:, :q]
+        # Universal contrast-leverage identifiability guard (matching expression.py:140 & api.py):
+        # abstain if any single independent donor/block carries >50% of contrast leverage (e.g. singleton arm in 1v5v5 omnibus)!
+        if has_blocks and target_const_in_blk:
+            _, _bi_lev = np.unique(blk_inv_all[pres_donors], return_inverse=True)
+            _nb_lev = int(_bi_lev.max()) + 1
+            _mb_lev = (_bi_lev[:, None] == np.arange(_nb_lev)).astype(np.float64)
+            _xb_lev = (_mb_lev.T @ Xp_obs[pres_donors]) / np.maximum(_mb_lev.sum(axis=0)[:, None], 1.0)
+            _x0b_lev = (_mb_lev.T @ X0[pres_donors]) / np.maximum(_mb_lev.sum(axis=0)[:, None], 1.0)
+            _u0b, _s0b, _ = np.linalg.svd(_x0b_lev, full_matrices=False)
+            _q0b = _u0b[:, _s0b > 1e-10 * (_s0b[0] if len(_s0b) else 1.0)]
+            _uxb, _sxb, _ = np.linalg.svd(_xb_lev - _q0b @ (_q0b.T @ _xb_lev), full_matrices=False)
+            _bxb = _uxb[:, _sxb > 1e-10 * (_sxb[0] if len(_sxb) else 1.0)]
+            _h0_l = np.square(_q0b).sum(axis=1)
+            _hx_l = np.square(_bxb).sum(axis=1) if _bxb.size else np.zeros(_nb_lev)
+            _active_lev = (_hx_l > 1e-10) & ((1.0 - _h0_l) > 1e-10)
+            _min_res_lev = (
+                float(np.min(((1.0 - _h0_l - _hx_l) / np.maximum(1.0 - _h0_l, 1e-30))[_active_lev]))
+                if np.any(_active_lev) else 0.0
+            )
+        else:
+            _h0_l = np.sum(Q0 * Q0, axis=1)
+            _hx_l = np.square(U_xp).sum(axis=1)
+            _active_lev = (_hx_l > 1e-10) & ((1.0 - _h0_l) > 1e-10)
+            _min_res_lev = (
+                float(np.min(((1.0 - _h0_l - _hx_l) / np.maximum(1.0 - _h0_l, 1e-30))[_active_lev]))
+                if np.any(_active_lev) else 0.0
+            )
 
         R_w = R_bar * sw[:, None]
         R_tilde = R_w - Q0 @ (Q0.T @ R_w)
@@ -1553,7 +1580,14 @@ def test_intrinsic_state_shift(
         diag_G = np.diag(G_sub)
         h0_d = np.sum(Q0 * Q0, axis=1)
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
-        om_n = np.ones(n_pres, dtype=np.float64)
+        ss_tot_g = np.sum(R_tilde * R_tilde, axis=0)
+        act_g_om = np.flatnonzero(ss_tot_g > 1e-12)
+        if (not has_blocks) and len(act_g_om) > 0 and (n_pres - r0) >= 2:
+            om_n = _contrast_blind_donor_variance(R_tilde, h0_d, ss_tot_g, float(n_pres - r0), act_g_om)
+            if not np.any(om_n > 1e-12):
+                om_n = np.ones(n_pres, dtype=np.float64)
+        else:
+            om_n = np.ones(n_pres, dtype=np.float64)
 
         if has_blocks:
             _, b_loc = np.unique(blk_inv_all[pres_donors], return_inverse=True)
@@ -1601,6 +1635,8 @@ def test_intrinsic_state_shift(
         f_bet = f_wit = scale_bet = scale_wit = 0.0
         c_bet = np.zeros(q, dtype=np.float64)
         s_wit = np.ones(q, dtype=np.float64)
+        if ((not has_blocks) or (not leaf_use_perm)) and _min_res_lev < 0.05:
+            return None
         if (not leaf_use_perm) and has_blocks and G_loc is not None and b_loc is not None:
             if not target_const_in_blk_m:
                 tc_pres = t_codes_all[pres_donors]

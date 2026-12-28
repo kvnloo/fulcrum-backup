@@ -189,18 +189,19 @@ nearly always towards more right calls; one of 24 variants of the test of expres
 differ by at most .02 in recall. They stay on the list of open constants.
 
 
-### v0.18.0 Multi-Scale Forest, Alignment, Abundance & Stability Constants
+### v0.19.0 Multi-Scale Forest, Common-Donor Noise, Alignment & Stability Constants
 
 | Module | Symbol | Value | Role |
 |---|---|---:|---|
 | `gauge.py` | `walkers` (default arg) | `2` | Two-walker collision heat trace (`Tr(P^2)`) weighting geometric diversity in compositional reference anchoring |
-| `trees.py` | `AXES`, `REACH`, `BINS`, `NARROW` | `3`, `6.0`, `64`, `0.05` | Exact top covariance eigenvectors (`np.linalg.eigh`) per split, projection clip, 1D histogram bins, and minimum component share |
-| `trees.py` | `KEEP`, `CYCLES`, `CLOSE`, `EXACT`, `END` | `4`, `8`, `1e-2`, `1e-6`, `1000` | Maximum (top 4) starting points kept per node, initial multi-start EM cycles & tolerance, final winning-split EM convergence tolerance, and maximum final EM cycle cap |
-| `trees.py` | `TOGETHER`, `GOLDEN`, `AT_ONCE` | `2**11` (`2048`), `(sqrt(5)-1)/2`, `2**23` | Cell-batch tile size, golden-ratio stride, and vectorized accumulation chunk size |
+| `trees.py` | `AXES`, `REACH`, `BINS`, `NARROW` | `3`, `6.0`, `64`, `0.05` | Top covariance eigenvectors (`np.linalg.eigh`) per split (with empirical bimodal-valley fallback on higher axes when top-3 do not split), projection clip, 1D histogram bins, and minimum component share |
+| `trees.py` | `KEEP`, `CYCLES`, `CLOSE`, `EXACT`, `END` | `4`, `8`, `1e-2`, `1e-6`, `1000` | Maximum starting points kept per node, initial multi-start EM cycles & tolerance, final winning-split EM convergence tolerance, and maximum final EM cycle cap |
+| `trees.py` | `TOGETHER`, `GOLDEN`, `AT_ONCE` | `2**11` (`2048`), `(sqrt(5)-1)/2`, `2**23` | Cell-batch tile size, golden-ratio stride, and vectorized accumulation chunk size (`ssyrk` dense-BLAS overlap when `nnz * 20 >= N * M`) |
 | `align.py` | `PAIRS`, `TURNS`, `CLOSE`, `PEERS` | `2**20`, `200`, `1e-6`, `128` | Leaf-level Sinkhorn alignment (no discrete Ward dendrogram cut): pair sample cap, solver turns, convergence tolerance, and peer cap (`65,536`-cell streaming chunks) |
-| `forest.py` | `EVEN`, `FEW_GUIDE`, `FEW`, `GUIDES`, `PASSES` | `4.0`, `2**13` (`8192`), `2**15` (`32768`), `8`, `64` | Gamma shape for donor-weight Latin-hypercube draws, guide-tree fit cap, test-tree fit cap, guide count, and alignment passes (chunked `L == 1` planting and in-place `Look.at`) |
-| `api.py` | `TREES`, `LOOKS`, `STATES` | `32`, `8`, `4` | Multi-scale partition forest size, equal-depth thinning looks, and expression-test looks (`STATES` doubled to 4 in v0.18.0) |
-| `abundance.py` | `SIZES`, `LARGEST`, `PILOT`, `WATCHED`, `AT_ONCE` | `(1, 1/4, 1/16, 1/64)`, `20.0`, `256`, `2**14`, `64` | Four-scale empirical-Bayes prior variance grid (`4**-k` for `k=0..3`), effect cap, pilot wild-bootstrap draws, watched cells, and wild-bootstrap draw batch size (Smyth 2004 variance moderation) |
-| `depth.py` | `alike` collinearity guard | `1e-12` | Returns `cur` unchanged when all projected contrast columns lie in `span(X0)` |
-| `expression.py` | `middle()` bins, `States` window & RAM caps | `2**12`, `2**21` nnz, `512 MiB` / `256 MiB` | Histogram centering bins, sparse-scatter window cap, live dense table cap (`512 MiB`), and `every=True` gene-tensor cap (`256 MiB`) |
-| `_packed.py` | `ThinnedView` | zero-copy | On-the-fly deterministic count thinning over `CompactCSR` without duplicating thinned count arrays |
+| `forest.py` | `EVEN`, `FEW_GUIDE`, `FEW`, `GUIDES`, `PASSES` | `4.0`, `2**13` (`8192`), `2**15` (`32768`), `8`, `64` | Gamma shape for donor-weight Latin-hypercube draws, guide-tree fit cap, test-tree fit cap, guide count, and alignment passes (chunked `L == 1` planting with phase preservation and in-place `Look.at`) |
+| `api.py` | `TREES`, `LOOKS`, `STATES` | `32`, `8`, `4` | Multi-scale partition forest size, equal-depth thinning looks, and expression-test looks; global RMS embedding normalization in `_by_content` and `min_d((1 - H_total_d) / (1 - h0_d)) < 0.05` (equivalently `max_d(h_x,d / (1 - h0,d)) > 0.95`) conditional FWL residual-leverage identifiability guard |
+| `abundance.py` | `SIZES`, `LARGEST`, `PILOT`, `WATCHED`, `AT_ONCE` | `(1, 1/4, 1/16, 1/64)`, `20.0`, `256`, `2**14`, `64` | Four-scale empirical-Bayes prior variance grid (`4**-k` for `k=0..3`), effect cap, pilot wild-bootstrap draws, watched cells, and wild-bootstrap draw batch size |
+| `abundance.py` | `KEPT`, `PART`, `TELL`, `SMALL`, `STILL`, `MOST` | `2**23`, `2**11`, `8`, `0.1`, `0.05`, `100` | Common-donor noise covariance (`apart()`) memory cap, node-chunk size (`under` slicing), representative tree count (`among` whose leaves estimate donor-shared noise), eigenvalue retention fraction, IRLS convergence tolerance, and iteration cap (paired with `_WEBB` 6-point wild weights and `tanh` continuous p-value early-stopping) |
+| `depth.py` | `LEAST`, `ENOUGH`, `FEW`, `FINE`, `MANY`, `SMALL`, `TOGETHER`, `ROUNDS`, `SHALLOW` | `2**20`, `2**14`, `2**13`, `2**8`, `2**6`, `7`, `2**12`, `30`, `1.0` | Non-materializing depth-equalization chunk caps, robust Cauchy-IRLS `donor_effect` (for `M >= 3`), scalar survival (`gone`) & hidden-noise (`hidden`) slope compensation across leaves, and deep-arm 1st-percentile QC floor bound |
+| `expression.py` | `SIZES`, `TOGETHER`, `NEAR`, `DEGREE`, `ENOUGH` | `(1.0, 0.25)`, `2**21`, `3.0`, `6`, `2**11` | Single-pass Strahler post-order hierarchical expression test (`States.each`), per-set Welch–Satterthwaite residual degrees of freedom, variance-standardized correlation-only Ledoit–Wolf shrinkage, and zero-overlap (`G_AB == 0`) disjoint-island merge stop |
+| `_packed.py` | `ThinnedView` | zero-copy | On-the-fly deterministic count thinning over 1-byte pair-encoded `CompactCSR` with bounds-checked negative array indexing |

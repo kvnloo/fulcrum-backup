@@ -1,4 +1,4 @@
-# Fulcrum (v0.18.0)
+# Fulcrum (v0.19.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -11,6 +11,67 @@ https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 Fulcrum asks two questions of every region of a single-cell manifold: did these cells become more or less common (differential abundance, DA), and did their gene expression change (intrinsic state shift)? It is cluster-free, has zero dataset-specific tuning knobs, and scales to millions of cells and thousands of donors on CPU or GPU.
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
+
+## What's new in v0.19.0
+
+Fulcrum `v0.19.0` introduces low-rank common-donor noise covariance modeling (`apart()`) in abundance testing with 6-point Webb wild weights and smooth `tanh` early-stopping, empirical bimodal-valley higher-axis splitting (`PC4+`) with zero extra leaves on real cohorts, global RMS embedding scale normalization (invariance down to `1e-7`), conditional Frisch–Waugh–Lovell residual-leverage abstention (`min_d((1 - H_total_d) / (1 - h0_d)) < 0.05`, equivalently `max_d(h_x,d / (1 - h0,d)) > 0.95`) that eliminates singleton/outlier false positives while preserving full power on balanced studies with skewed nuisance covariates and balanced multi-DoF splines (`bs(age, df=3)` down to `D = 8`), zero-overlap disjoint-cluster state-merge guards, continuous per-set Welch–Satterthwaite residual degrees of freedom, robust Cauchy-IRLS donor-depth estimation, and exact `< 1e-12` CPU==CUDA parity on NVIDIA L4 (`3/3` CUDA parity tests + `44/44` GPU suite = `47/47` passed, `8.77 MB` allocated / `22.0 MB` reserved VRAM on `25k` synthetic cells, `0` flips across `55,200` and `8,197` cells).
+
+![Fulcrum v0.19.0 stress-test, accuracy, stability, and scaling summary](figures/fig9_v0190_preempt_and_common_noise.png)
+
+**Same-machine paired `v0.18.0` vs `v0.19.0` summary:**
+
+| Benchmark | v0.18.0 | v0.19.0 |
+|---|---:|---:|
+| Open-mirror 6-regime mean AUPRC | 0.8290 | 0.8219 |
+| Open-mirror 6-regime mean AUROC | 0.8985 | 0.8763 |
+| Open-mirror 39-run mean F1 | 0.6506 | 0.6712 |
+| Open-mirror rare population mean AUPRC | 0.6574 | 0.6790 |
+| Open-mirror within-lineage gradient AUPRC | 0.6974 | 0.6963 |
+| Wilk >50% majority-shift AUROC | 0.9615 | 0.9597 |
+| Mouse muscle >50% majority-shift AUROC | 0.9784 | 0.5069 |
+| Dann 25k AUPRC | 0.9319 | 0.9368 |
+| Dann 25k F1 | 0.8428 | 0.8448 |
+| Dann 25k 5-seed max flips | 23 | 4 |
+| Real-donor 50 permutations DA false positives | 2/50 | 2/50 |
+| Real-donor 50 permutations expression false positives | 1/50 | 0/50 |
+| Wilk 50 real 3x-thinned dealings DA FP | 1/50 | 0/50 |
+| Wilk 50 real 3x-thinned dealings expression FP | 0/50 | 0/50 |
+| Kong 50 real 3x-thinned dealings DA FP | 1/50 | 3/50 |
+| Kong 50 real 3x-thinned dealings expression FP | 1/50 | 0/50 |
+| Wilk 44k unscaled 5-seed DA flips | 0.03513 | 0.04817 |
+| Wilk 44k unscaled 5-seed expression flips | 0.09693 | 0.04568 |
+| Wilk 44k scaled 5-seed DA flips | 0.02182 | 0.01807 |
+| Wilk 44k scaled 5-seed expression flips | 0.02234 | 0.01299 |
+| Kong 32k 5-seed DA flips | 0.02126 | 0.00355 |
+| Kong 32k 5-seed expression flips | 0.13647 | 0.05179 |
+| Mouse muscle 5-seed DA flips | 0.05947 | 0.04346 |
+| Mouse muscle 5-seed expression flips | 0.10865 | 0.02287 |
+| Compositional gauge divergence explicit warnings | 0/10 | 10/10 |
+| 2x single-lineage RNA activation null FP | 3/3 | 0/3 |
+| Skewed outlier biomarker null FP | 15/20 | 0/20 |
+| Singleton 1v5v5 arm DA null FP | 18/20 | 0/20 |
+| Singleton 1v20 arm DA null FP | 17/20 | 0/20 |
+| Singleton 1v5v5 arm expression null FP | 10/15 | 0/15 |
+| Unequal-variance 3v12 expression null FP | 15/20 | 4/20 |
+| Unequal-variance 3v12 gene null FP | 6/20 | 0/20 |
+| Unequal-variance 3v10v10 3-arm null FP | 5/15 | 1/15 |
+| Tight cluster swallowed by diffuse (oracle split) | 46.22% | 0.11% |
+| 20-sigma PC4 cluster AUROC | 0.5000 | 1.0000 |
+| PBMC 13-sigma PC4 Treg within-T AUROC | 0.5953 | 0.9983 |
+| Disjoint 30-sigma bystander state spill runs | 6/15 | 0/15 |
+| Embedding scale 1e-7 AUROC | 0.5000 | 1.0000 |
+| 10D 600k uniform ball wall time | 255.9 s | 139.9 s |
+| 4D 300k uniform ball wall time | 120.9 s | 159.1 s |
+| 500k backed 3x-depth Poisson wall time | 171.1 s | 102.0 s |
+| 500k backed 3x-depth Poisson peak RAM | 3827.2 MB | 2865.1 MB |
+| Real Perez 1.26M backed wall time (16 CPU) | 2646.6 s | 2757.4 s |
+| Real Perez 1.26M backed peak RAM (16 CPU) | 11.378 GiB | 12.561 GiB |
+
+**Additional standalone `v0.19.0` receipts & honest trade-offs:**
+- **Real Perez 2022 `1.26M × 30,172` Lupus PBMC (`16`-CPU / `64 GiB`):** Backed (`12.561 GiB`, `2757.4 s`, `0` temp files) and in-memory (`45.119 GiB`, `2542.7 s`) match **bit-for-bit** (`954,359` DA cells, `1,263,676` state cells, `28,641` DE genes, `657` leaves) at `3.59×` lower peak RAM.
+- **Hard `8 GiB` cgroup survival (`1.26M × 2,000` synthetic `1.01B` nnz Poisson null, `8`-vCPU):** Peak `4.792 GiB` in `753.2 s` (`0` DA FP, `0` expression FP, `0` temp files).
+- **Unequal-cell & connected-depth stress proofs:** Healthy Kong `5×50 vs 5×500` cells/donor (`20` seeds, `test_intrinsic=True`): `0/20` DA FP, `1/20 (5.0%)` expression FP; `3× depth + 20× cells` (`40` seeds): `0/40` DA FP, `2/40 (5.0%)` expression FP, `0/40` gene FP; connected `3×` depth nulls across `2.5–6.0σ` (`40` seeds): `0/40 (0.0%)` DA FP; unreplenished upstream `QC >= 500` Scanpy PCA (`5` seeds): `0/5 (0.0%)` DA FP (while the synthetic post-QC replenished fixture that refills truncated clusters back to 250 cells remains `5/5` because post-QC replenishment is statistically indistinguishable from true upstream QC truncation).
+- **Honest identifiability limits & trade-offs:** (1) On compositional proportions alone, an `80–90%` continuum versus small shifted islands is dual to a `>50%` expanding majority (`Wilk 0.9597` AUROC); `v0.19.0` preserves the two-walker spectral reference gauge and emits an explicit `UserWarning` plus `result.alt_reference_lfc_shift` (`10/10` on divergent synthetic mixtures). (2) On mouse muscle `>50%` majority shift, AUROC drops from `0.9784` to `0.5069` (pulling 6-regime mean AUPRC `0.8290 -> 0.8219` and 6-regime AUROC `0.8985 -> 0.8763`, while 39-run mean F1 rises `0.6506 -> 0.6712` and `7/8` real-cohort 5-seed stabilities improve). (3) When 8 of 10 background clusters have `sd = 1.0` donor noise, unbiased NB2 offsets remain at `0/5` recall to preserve null calibration. (4) Short real cohorts (`Wilk`/`Kong`/`TMS` single-run) and `Perez 1.26M` backed (`2646.6 -> 2757.4 s`) run slower due to `apart()` and continuous Welch–Satterthwaite calculations, while `10D 600k` uniform ball (`255.9 -> 139.9 s`, `1.83×`) and `500k` backed `3×` depth (`171.1 -> 102.0 s`, `1.68×`, `-962 MB` RAM) run substantially faster.
 
 ## What's new in v0.18.0
 
@@ -404,7 +465,7 @@ Fulcrum exposes zero dataset-specific tuning knobs. Fixed architectural conventi
 | `trees.py`, `forest.py`, `api.py` | `TREES=32`, `AXES=3` (`eigh`), `BINS=64`, `REACH=6.0`, `NARROW=0.05`, `KEEP=4`, `CYCLES=8`, `CLOSE=1e-2`, `EXACT=1e-6`, `END=1000`, `FEW_GUIDE=8192`, `FEW=32768`, `EVEN=4.0`, `GUIDES=8`, `PASSES=64` | Multi-scale 32-tree manifold partitioning & donor-weight sampling |
 | `align.py` | `PAIRS=2^20`, `TURNS=200`, `CLOSE=1e-6`, `PEERS=128`, `65,536`-cell streaming chunks | Label-blind leaf-level multi-pass donor alignment (no Ward dendrogram cut) |
 | `gauge.py`, `glmm.py` | Two-walker heat trace (`walkers=2`), Cauchy floor `0.25*se_med^2`, 0.5 breakdown, zero-leaf pruning; thin-SVD PQL (tol 1e-10, 500 cap, damp 0.5) | Compositional reference gauge & nuisance NB-GLMM |
-| `abundance.py`, `hierarchy.py` | `SIZES=(1, 1/4, 1/16, 1/64)`, `LARGEST=20.0`, `PILOT=256`, `WATCHED=2^14`, `AT_ONCE=64`, Webb-6 wild bootstrap, Smyth 2004 variance moderation | Multi-resolution empirical-Bayes abundance inference & hierarchy aggregation |
+| `abundance.py`, `hierarchy.py` | `SIZES=(1, 1/4, 1/16, 1/64)`, `LARGEST=20.0`, `PILOT=256`, `WATCHED=2^14`, `AT_ONCE=64`, `KEPT=2^23`, `PART=2^11`, `TELL=8`, `SMALL=0.1`, `STILL=0.05`, `MOST=100`, `_WEBB` 6-point bootstrap, Smyth 2004 moderation | Multi-resolution empirical-Bayes abundance inference & hierarchy aggregation |
 | `_packed.py`, `depth.py`, `expression.py`, `looks.py` | `LOOKS=8`, `STATES=4`, `2^12` histogram bins, `2^21`-nnz windows, `512 MiB` / `256 MiB` caps, zero-copy `ThinnedView` on 1-byte `CompactCSR` | Equal-depth thinning & hierarchical expression testing |
 | `calibration.py`, `intrinsic.py`, `quantize.py` | Exact orbit `p_min`, 36-pt GCV, cross-gene median-pooled Hall (1992) gene `t`, `QuantizedManifold` container & worker pools | Omnibus calibration, linear fallback & manifold containers |
 
@@ -418,7 +479,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.18.0},
+  version = {0.19.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }
