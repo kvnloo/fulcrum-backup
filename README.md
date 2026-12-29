@@ -1,4 +1,4 @@
-# Fulcrum (v0.20.0)
+# Fulcrum (v0.20.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -25,7 +25,7 @@ Fulcrum v0.20.0 combines an optional zero-ABI Cython sparse count reader (`_trel
 
 ### Same-Machine Paired Benchmarks (v0.19.0 vs v0.20.0)
 
-| Metric | v0.19.0 | v0.20.0 |
+| Metric | v0.19.0 | v0.20.1 |
 |---|---:|---:|
 | 6-regime mean AUPRC | 0.8219 | 0.8219 |
 | 39-run mean AUPRC | 0.8123 | 0.8123 |
@@ -546,7 +546,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.20.0},
+  version = {0.20.1},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

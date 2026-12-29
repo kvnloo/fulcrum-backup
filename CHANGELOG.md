@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.1 - 2026-12-29
+
+### Packaging
+- Updated Linux `cibuildwheel` base images in `.github/workflows/publish.yml` to `manylinux_2_28` (`x86_64` and `aarch64`) so all 16 prebuilt platform wheels plus the pure-Python fallback sdist publish cleanly to PyPI; zero statistical, algorithmic, or test changes relative to `v0.20.0`.
+
 ## 0.20.0 - 2026-12-29
 
 ### Added
