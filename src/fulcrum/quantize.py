@@ -131,12 +131,15 @@ def project_leaf_values_streaming(
     qm: QuantizedManifold,
     leaf_values: np.ndarray,
     device: str = "auto",
+    label: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Values of the leaves seen from every cell, by its memberships."""
+    """Values of the leaves seen from every cell, by its memberships. label: annotated types of the cells, if they were given."""
     V = np.asarray(leaf_values, dtype=np.float64)
     if getattr(qm, "tree", None) is not None and getattr(qm, "origin", None) is not None:
         t_dev = _resolve_torch_device(device)
-        out = qm.tree.spread_out((np.asarray(Z, dtype=np.float32) - qm.origin.astype(np.float32)), V.reshape(len(V), -1), torch_dev=t_dev)
+        _Z_arr = np.asarray(Z)
+        _Z_rel = (_Z_arr - qm.origin.astype(np.float64)).astype(np.float32) if _Z_arr.dtype == np.float64 else (_Z_arr.astype(np.float32, copy=False) - qm.origin.astype(np.float32))
+        out = qm.tree.spread_out(_Z_rel, V.reshape(len(V), -1), torch_dev=t_dev, label=label)
         return out[:, 0] if V.ndim == 1 else out
     M = len(qm.leaf_masses)
     if M == 1:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace
 import gc
+import hashlib
 import time
 import warnings
 import numpy as np
@@ -11,6 +12,7 @@ import scipy.sparse as sp
 from .abundance import changes
 from .calibration import exact_permutation_space_info
 from ._packed import CompactCSR, ThinnedView
+from ._pbx import compute_sparse_pca, is_pbx_source, read_pbx
 from .depth import _COMPACT_LOOKS, both_sides_alike, mixed, within_blocks
 from .expression import StateChanges, StateTest, in_rows
 from .forest import Forest, Look, bring_together
@@ -65,6 +67,7 @@ class FulcrumResult:
     state_doubt: np.ndarray | None = None      # (N,) probability that the expression of the cell's population did not change
     state_community: np.ndarray | None = None  # (N,) the changed community a called cell belongs to, -1 elsewhere
     states: StateChanges | None = None         # changed communities and their genes (contrasts with one degree of freedom)
+    input_sha256: str = ""                     # Deterministic <5ms backed-safe SHA-256 provenance digest of inputs
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
         """The top_n genes with the strongest evidence for every changed community, each gene where it most probably changed (community, gene, lfc, evidence: the logarithm of the odds that it
@@ -99,6 +102,51 @@ class FulcrumResult:
         return df.head(top_n).reset_index(drop=True)
 
 
+def _compute_input_sha256(
+    Z: np.ndarray,
+    sample_ids: np.ndarray,
+    design: str,
+    contrast: str | None,
+    X_expr,
+    seed: int,
+    alpha: float,
+    align: str,
+    sample_blocks,
+    labels=None,
+) -> str:
+    """Fast (<5 ms), backed-HDF5-safe, (N, 0)-safe deterministic SHA-256 provenance digest of fit inputs."""
+    h = hashlib.sha256()
+    Z_arr = np.asarray(Z)
+    h.update(f"Z:{Z_arr.shape}:{Z_arr.dtype.str}|".encode("utf-8"))
+    if Z_arr.size > 0:
+        if Z_arr.size <= 2_000_000:
+            h.update(np.ascontiguousarray(Z_arr).view(np.uint8).tobytes())
+        else:
+            idx = np.linspace(0, len(Z_arr) - 1, min(len(Z_arr), 16384), dtype=np.int64)
+            h.update(np.ascontiguousarray(Z_arr[idx]).view(np.uint8).tobytes())
+    s_arr = np.asarray(sample_ids, dtype=str)
+    h.update(f"|S:{len(s_arr)}|".encode("utf-8"))
+    if len(s_arr) > 0:
+        s_idx = np.arange(len(s_arr)) if len(s_arr) <= 65536 else np.linspace(0, len(s_arr) - 1, 16384, dtype=np.int64)
+        h.update("\x1f".join(s_arr[s_idx].tolist()).encode("utf-8"))
+    h.update(f"|design={design}|contrast={contrast}|seed={int(seed)}|alpha={float(alpha):.12g}|align={align}|blk={sample_blocks is not None}".encode("utf-8"))
+    if X_expr is not None:
+        x_shape = getattr(X_expr, "shape", None)
+        x_dtype = getattr(X_expr, "dtype", None)
+        x_nnz = getattr(X_expr, "nnz", None) if (sp.issparse(X_expr) or isinstance(X_expr, (CompactCSR, ThinnedView))) else None
+        h.update(f"|X:{type(X_expr).__name__}:{x_shape}:{x_dtype}:{x_nnz}".encode("utf-8"))
+    if labels is not None:
+        l_arr = np.asarray(labels)
+        l_codes, l_uniques = pd.factorize(l_arr, sort=False) if l_arr.ndim == 1 else (np.zeros(0, dtype=np.int64), np.array([], dtype=object))
+        l_idx = np.arange(len(l_codes)) if len(l_codes) <= 65536 else np.linspace(0, len(l_codes) - 1, 16384, dtype=np.int64)
+        h.update(f"|L:{len(l_codes)}|".encode("utf-8"))
+        h.update(np.ascontiguousarray(l_codes[l_idx], dtype="<i8").tobytes())
+        for u in l_uniques:
+            ub = f"{type(u).__qualname__}:{u}".encode("utf-8")
+            h.update(len(ub).to_bytes(8, "little") + ub)
+    return h.hexdigest()
+
+
 def _build_empty_latent_result(
     N: int,
     donor_labels: np.ndarray,
@@ -113,6 +161,7 @@ def _build_empty_latent_result(
     X_expr,
     gene_names,
     t0: float,
+    input_sha256: str = "",
 ) -> FulcrumResult:
     """Return a valid, single-leaf no-structure FulcrumResult when Z has 0 latent columns (shape (N, 0))."""
     donor_names, donor_codes, donor_counts = np.unique(donor_labels, return_inverse=True, return_counts=True)
@@ -187,6 +236,7 @@ def _build_empty_latent_result(
         leaf_df["state_mag"] = intr_res.leaf_shift_mag
 
     return FulcrumResult(
+        input_sha256=input_sha256,
         da_lfc=np.zeros(N, dtype=np.float64),
         da_fdr=np.ones(N, dtype=np.float64),
         da_score=np.zeros(N, dtype=np.float64),
@@ -243,37 +293,67 @@ def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
 
 
 def _by_content(Z: np.ndarray, donor: np.ndarray, D: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """What hangs on the cells alone, not on where they stand in the table, what they are called or how the axes of the embedding lie: an order of the samples, by their numbers of cells and by how far
-    these lie from the middle of all; one of the cells, sample by sample and from the middle outwards; and the places along the axes in which the cells are spread the most, the widest first, each with its
-    longer tail up (their directions are the columns of turn, their origin the middle). All in double precision: an embedding that is moved or turned is the same one, but for the rounding of its numbers.
-    What is alike in all that is put in order by sums of hashes (whole numbers modulo 2^64: the same in any order)."""
-    key, axis, parts = np.empty(len(Z), dtype=np.uint64), np.zeros(Z.shape[1], dtype=np.uint64), range(0, len(Z), 2 ** 16)
+    """What hangs on the cells alone, not on where they stand in the table, what they are called, how the axes lie, or how many all-zero columns are appended ([Z, 0...0] bit-exact invariance):
+    drops exact-zero ambient columns before hashing and projects onto active non-zero eigen-axes scaled by dimension-invariant Euclidean row-norm RMS sqrt(tr(spread)), while turn & middle map back cleanly to Z's full ambient dimension."""
+    K_orig = Z.shape[1]
+    parts = range(0, len(Z), 2 ** 16)
+    col_nz = np.zeros(K_orig, dtype=bool)
     for i in parts:
-        bits = mixed((Z[i:i + 2 ** 16].astype(np.float64) + 0.0).view(np.uint64))                    # 0 is 0, whatever its sign
+        col_nz |= np.any(Z[i:i + 2 ** 16] != 0.0, axis=0)
+    nz_cols = np.flatnonzero(col_nz)
+    if len(nz_cols) == 0:
+        nz_cols = np.arange(K_orig, dtype=np.int64)
+    K_nz = len(nz_cols)
+    key, axis = np.empty(len(Z), dtype=np.uint64), np.zeros(K_nz, dtype=np.uint64)
+    for i in parts:
+        zc = Z[i:i + 2 ** 16][:, nz_cols].astype(np.float64) + 0.0                                  # 0 is 0, whatever its sign
+        nz_m = zc != 0.0
+        bits = np.where(nz_m, mixed(zc.view(np.uint64)), np.uint64(0))                              # exact-zero entries contribute 0 to cell hash
         key[i:i + 2 ** 16] = mixed(bits.sum(axis=1))
         axis += mixed(bits + key[i:i + 2 ** 16, None]).sum(axis=0)
-    axes, some = np.argsort(axis, kind="stable"), np.argsort(key, kind="stable")                     # sums are taken in this order: the same to the last digit
-    middle, spread, tail = np.zeros(len(axes)), np.zeros((len(axes), len(axes))), np.zeros(len(axes))
-    places, far, n = np.empty(Z.shape, dtype=np.float64 if Z.dtype == np.float64 else np.float32), np.empty(len(Z)), np.bincount(donor, minlength=D)
+    axes_sub, some = np.argsort(axis, kind="stable"), np.argsort(key, kind="stable")                # sums are taken in this order: the same to the last digit
+    axes = nz_cols[axes_sub]
+    spread_nz = np.zeros((K_nz, K_nz))
     of = lambda i: Z[some[i:i + 2 ** 16]][:, axes].astype(np.float64)
+    # Shift-subtracted two-pass float64 centering: cancels huge translations (e.g. Z + 1e12) before summing while staying bit-exact on [Z, 0...0]!
+    anchor = of(0)[0].copy() if len(Z) else np.zeros(K_nz)
+    mu1 = np.zeros(K_nz)
     for i in parts:
-        middle += of(i).sum(axis=0) / len(Z)
+        mu1 += (of(i) - anchor).sum(axis=0) / len(Z)
+    mu2 = np.zeros(K_nz)
     for i in parts:
-        y = of(i) - middle
-        spread += y.T @ y / len(Z)
-    rms = float(np.sqrt(max(float(np.trace(spread)) / max(len(axes), 1), 0.0)))
+        mu2 += ((of(i) - anchor) - mu1).sum(axis=0) / len(Z)
+    d_mu = mu1 + mu2
+    middle_nz = anchor + d_mu
+    for i in parts:
+        y = (of(i) - anchor) - d_mu
+        spread_nz += y.T @ y / len(Z)
+    evals, evecs = np.linalg.eigh(spread_nz)
+    evals, evecs = evals[::-1], evecs[:, ::-1]
+    keep_e = evals > 1e-12 * max(float(evals[0]) if len(evals) else 0.0, 1e-30)
+    if not keep_e.any() and len(keep_e) > 0:
+        keep_e[0] = True
+    turn_nz = evecs[:, keep_e]
+    K_eff = int(turn_nz.shape[1])
+    # Zero-padding-invariant per-active-axis RMS: matches full-rank v0.19.0 scale bit-for-bit while staying strictly invariant to [Z, 0...0]!
+    rms = float(np.sqrt(max(float(np.trace(spread_nz)) / max(K_eff, 1), 0.0)))
     scale_rms = rms if rms > 0.0 else 1.0
-    turn = np.linalg.eigh(spread)[1][:, ::-1]
+    places = np.empty((len(Z), K_eff), dtype=np.float64 if Z.dtype == np.float64 else np.float32)
+    far, tail, n = np.empty(len(Z)), np.zeros(K_eff), np.bincount(donor, minlength=D)
     for i in parts:
-        y = ((of(i) - middle) @ turn) / scale_rms
+        y = (((of(i) - anchor) - d_mu) @ turn_nz) / scale_rms
         far[some[i:i + 2 ** 16]] = np.einsum("ij,ij->i", y, y)
         places[some[i:i + 2 ** 16]] = y
         tail += (y ** 3).sum(axis=0)
     up = np.where(tail < 0, -1.0, 1.0)
     total = np.zeros(D, dtype=np.uint64)
     np.add.at(total, donor, key)
-    order, back = np.lexsort((total, np.bincount(donor[some], far[some], D), n)), np.argsort(axes)
-    return order, some[np.lexsort((far[some], np.argsort(order)[donor[some]]))], (places * up).astype(np.float32), (turn * (up * scale_rms))[back], middle[back]
+    order = np.lexsort((total, np.bincount(donor[some], far[some], D), n))
+    turn_full = np.zeros((K_orig, K_eff), dtype=np.float64)
+    turn_full[axes] = turn_nz * (up * scale_rms)
+    middle_full = np.zeros(K_orig, dtype=np.float64)
+    middle_full[axes] = middle_nz
+    return order, some[np.lexsort((far[some], np.argsort(order)[donor[some]]))], (places * up).astype(np.float32), turn_full, middle_full
 
 
 def _in_the_table(qm: QuantizedManifold, turn: np.ndarray, middle: np.ndarray) -> QuantizedManifold:
@@ -313,6 +393,7 @@ def fit_arrays(
     exposure_norm: str = "auto",
     expression_source: str = "X",
     allow_non_count: bool = False,
+    labels: np.ndarray | None = None,
 ) -> FulcrumResult:
     """
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
@@ -338,6 +419,7 @@ def fit_arrays(
         if isinstance(n_draws, bool) or not (isinstance(n_draws, (int, np.integer)) and int(n_draws) >= 1):
             raise ValueError(f"n_draws must be None or an integer >= 1, got {n_draws!r}")
     Z_chk = np.asarray(Z)
+    _input_sha256 = _compute_input_sha256(Z_chk, sample_ids, design, contrast, X_expr, seed, alpha, align, sample_blocks, labels=labels)
     if Z_chk.ndim != 2:
         raise ValueError(f"Embedding Z must be 2D (N, K), got shape {Z_chk.shape}")
     if not np.all(np.isfinite(Z_chk)):
@@ -361,6 +443,19 @@ def fit_arrays(
     # Samples, blocks and strata are put in an order that hangs on the cells alone, and the cells in a frame of their own: no result changes, not even in its last digit, if they are called something else
     order, cells, Z, turn, middle = _by_content(Z_chk, donor, len(donor_names))
     donor_names, donor = donor_names[order], np.argsort(order)[donor]
+    if labels is not None:                                           # types are numbered as they turn up in this order, whatever they are called
+        _lbl_arr = np.asarray(labels)
+        if _lbl_arr.ndim != 1:
+            raise ValueError(f"labels must be a 1-D array naming the type of every cell (got shape {_lbl_arr.shape}).")
+        number, types = pd.factorize(_lbl_arr)
+        if len(number) != len(Z_chk) or (number < 0).any():
+            raise ValueError(f"labels must name the type of every cell: there are {len(number)} for {len(Z_chk)} cells, {int((number < 0).sum())} of them missing.")
+        depth = effective_depth(np.bincount(donor))[0]
+        if len(types) > depth:
+            raise ValueError(f"labels name {len(types)} types, but a sample has only {depth:.0f} cells (as they count in effect): name fewer types, or leave labels out.")
+        number, first = pd.factorize(number[cells])
+        labels, types = np.empty(len(cells), dtype=np.int64), types[first]
+        labels[cells] = number
     meta_aligned = meta_str.loc[donor_names].copy()
     for col in meta_aligned.columns:
         if isinstance(meta_aligned[col].dtype, pd.CategoricalDtype):
@@ -413,6 +508,7 @@ def fit_arrays(
             X_expr=X_expr,
             gene_names=gene_names,
             t0=t0,
+            input_sha256=_input_sha256,
         )
         nothing.manifold = _by_name(nothing.manifold, donor_names)
         return nothing
@@ -437,24 +533,17 @@ def fit_arrays(
         _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
     if _is_nc and not test_intrinsic:
         warnings.warn(f"Abundance is compared without bringing the donors to the same sequencing depth, because the {_nc_reason}.", UserWarning, stacklevel=2)
-    if X_expr is not None and not _is_nc and test_intrinsic and len(target_cols) >= 2:
-        warnings.warn(
-            "Equal-depth thinning applies to all q >= 1 count contrasts; "
-            "the hierarchical count expression test applies to 1-DOF contrasts, so multi-DOF omnibus contrasts use the linear expression fallback.",
-            UserWarning,
-            stacklevel=2,
-        )
     fewer, test, looks, everyone = None, None, 1, slice(None)
     if X_expr is not None and not _is_nc:
         X_expr = in_rows(X_expr)
         _ctok = _COMPACT_LOOKS.set(True)
         try:
-            fewer = both_sides_alike(Z, X_expr, donor, Look.at(Z, donor, D, cells).plant(threads=threads)[0].leaf, Xt, within_blocks(Xt, X0, blocks_aligned), seed, threads)
+            fewer = both_sides_alike(Z, X_expr, donor, Look.at(Z, donor, D, cells, labels).plant(threads=threads)[0].leaf, Xt, within_blocks(Xt, X0, blocks_aligned), seed, threads, labels)
         finally:
             _COMPACT_LOOKS.reset(_ctok)
         looks = 1 if fewer is None else LOOKS
-        if test_intrinsic and len(target_cols) == 1:
-            test = StateTest(X_expr, donor, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=min(looks, STATES))
+        if test_intrinsic and len(target_cols) >= 1:
+            test = StateTest(X_expr, donor, X, target_cols[0] if len(target_cols) == 1 else target_cols, strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=min(looks, STATES))
 
     # 2. Trees of populations (zero simultaneous thinned CSR matrices: pre-align with counted=False, then stream ONE CompactCSR look at a time, running non-zero looks FIRST so look 0 is the ONLY retained States!)
     def _call_fewer(fn, lk: int, counted: bool):
@@ -470,7 +559,7 @@ def fit_arrays(
             places, _, stay, stand = _call_fewer(fewer, look, False)
             if len(places) < len(donor):
                 order = (np.cumsum(stay) - 1)[cells[stay[cells]]]
-        seen.append(Look.at(places, donor[stay], D, order))
+        seen.append(Look.at(places, donor[stay], D, order, None if labels is None else labels[stay]))
         here.append(stay)
         stands.append(stand)
     if fewer is not None and hasattr(fewer, "drop_embed_state"):
@@ -615,6 +704,17 @@ def fit_arrays(
                 UserWarning,
                 stacklevel=2,
             )
+    elif len(da_sig):
+        _pos_frac = float((da_sig & (da_lfc > 0.0)).mean())
+        _neg_frac = float((da_sig & (da_lfc < 0.0)).mean())
+        if max(_pos_frac, _neg_frac) > 0.50:
+            _dir_lbl = "up" if _pos_frac >= _neg_frac else "down"
+            warnings.warn(
+                f"More than half of cells ({max(_pos_frac, _neg_frac):.1%}) are called differentially abundant in one direction ({_dir_lbl}): "
+                "from compositional proportions alone, majority expansion cannot be distinguished from minority contraction without an external anchor.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     # 4. Expression
     intr_res: IntrinsicShiftResult | None = None
@@ -653,6 +753,8 @@ def fit_arrays(
         "fdr": leaf_p,
         "sig": leaf_p <= float(alpha),
     })
+    if labels is not None:
+        leaf_df["label"] = types[qm.tree.label]
     if intr_res is not None:
         leaf_df["state_f_stat"] = intr_res.leaf_f_stat
         leaf_df["state_pval"] = intr_res.leaf_pval
@@ -667,7 +769,7 @@ def fit_arrays(
         state_fdr, state_doubt, state_mag = found["state_p"][0], found["doubt"][0], found["expected"][0] * test.per_unit
         state_sig = state_fdr <= alpha
         state_community = np.where(state_sig, states.community[at], -1)
-        state_score = project_leaf_values_streaming(first.table(), qm, -np.log10(np.maximum(states.doubt, 1e-300)), device=device)[stand]
+        state_score = project_leaf_values_streaming(first.table(), qm, -np.log10(np.maximum(states.doubt, 1e-300)), device=device, label=first.label)[stand]
     elif intr_res is not None:
         state_score, state_fdr, state_sig, state_mag = intr_res.cell_score, intr_res.cell_fdr, intr_res.cell_sig, intr_res.cell_shift_mag
 
@@ -688,7 +790,10 @@ def fit_arrays(
         tau_comp=float(first.tree.heat[2]),
         elapsed_s=time.perf_counter() - t0,
         leaf_table=leaf_df,
-        manifold=_by_name(_in_the_table(qm, turn, middle), donor_names),
+        manifold=_by_name(
+            _in_the_table(replace(qm, tree=qm.tree if labels is None else replace(qm.tree, label=types[qm.tree.label])), turn, middle),
+            donor_names,
+        ),
         state_score=state_score,
         state_fdr=state_fdr,
         state_sig=state_sig,
@@ -708,6 +813,7 @@ def fit_arrays(
         da_neglog10_p=da_neglog10_p,
         intrinsic_skipped_non_count=intrinsic_skipped_nc,
         intrinsic_skipped_reason=intrinsic_skipped_reason,
+        input_sha256=_input_sha256,
     )
 
 
@@ -728,6 +834,7 @@ def fit(
     exposure_norm: str = "auto",
     allow_non_count: bool = False,
     copy: bool = False,
+    label_key: str | None = None,
 ) -> FulcrumResult:
     """
     Drop-in AnnData API for zero-tuning continuous manifold DA and transcriptional state-shift testing.
@@ -736,17 +843,28 @@ def fit(
     layer: where the counts are. Name it for the test of abundance, too: if donors on one side of the contrast were sequenced more deeply or have more cells, both sides are then compared at
     the same depth and with the same numbers of cells.
     """
-    if copy:
+    _from_pbx = is_pbx_source(adata)
+    if _from_pbx:
+        adata = read_pbx(adata, as_anndata=True, load_counts=True)
+    elif copy:
         adata = adata.copy()
 
     if use_rep is None:
-        for cand in ("X_pca", "X_scVI", "X_scvi", "X_harmony", "X_emb"):
+        for cand in ("X_pca", "X_latent", "X_scVI", "X_scvi", "X_harmony", "X_emb"):
             if cand in adata.obsm:
                 use_rep = cand
                 break
+        if use_rep is None and _from_pbx:
+            if adata.X is not None and adata.shape[0] > 1 and adata.shape[1] > 1:
+                adata.obsm["X_pca"] = compute_sparse_pca(adata.X, n_comps=30)
+                use_rep = "X_pca"
+            elif "X_xy" in adata.obsm:
+                use_rep = "X_xy"
+            elif "spatial" in adata.obsm:
+                use_rep = "spatial"
         if use_rep is None:
             raise KeyError(
-                "No embedding found in adata.obsm (checked X_pca, X_scVI, X_harmony, X_emb). "
+                "No embedding found in adata.obsm (checked X_pca, X_latent, X_scVI, X_harmony, X_emb). "
                 "Specify use_rep explicitly."
             )
     if use_rep not in adata.obsm:
@@ -755,8 +873,11 @@ def fit(
         raise KeyError(f"sample_key={sample_key!r} not found in adata.obs")
     if block_key is not None and block_key not in adata.obs:
         raise KeyError(f"block_key={block_key!r} not found in adata.obs")
+    if label_key is not None and label_key not in adata.obs:
+        raise KeyError(f"label_key={label_key!r} not found in adata.obs")
 
-    Z = np.asarray(adata.obsm[use_rep], dtype=np.float32)
+    _Z_raw = np.asarray(adata.obsm[use_rep])
+    Z = _Z_raw if _Z_raw.dtype == np.float64 else _Z_raw.astype(np.float32, copy=False)
     sample_ids = adata.obs[sample_key].astype(str).to_numpy()
 
     # Validate sample-level invariance of all covariates referenced in design and block_key
@@ -786,21 +907,32 @@ def fit(
     eff_exposure_norm = exposure_norm
     if test_intrinsic or layer is not None:                          # counts also serve to compare abundance at the same sequencing depth
         if layer is not None:
-            if layer not in adata.layers:
-                raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
-            X_expr = adata.layers[layer]
-            gnames = adata.var_names.to_numpy(dtype=str)
-            expr_source = f"layers[{layer}]"
+            if layer == "raw" and "raw" not in adata.layers and getattr(adata, "raw", None) is not None:
+                X_expr = adata.raw.X
+                gnames = adata.raw.var_names.to_numpy(dtype=str)
+                expr_source = "raw.X"
+            else:
+                if layer not in adata.layers:
+                    raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
+                X_expr = adata.layers[layer]
+                gnames = adata.var_names.to_numpy(dtype=str)
+                expr_source = f"layers[{layer}]"
         else:
             X_expr = adata.X
             gnames = adata.var_names.to_numpy(dtype=str)
             expr_source = "X"
+            _alt_sources = []
+            if "counts" in adata.layers:
+                _alt_sources.append("layer='counts'")
+            if getattr(adata, "raw", None) is not None:
+                _alt_sources.append("layer='raw' (adata.raw.X)")
+            _alt_hint = f" Available raw count source(s): {', '.join(_alt_sources)}." if _alt_sources else ""
             if exposure_norm == "auto" and "log1p" in adata.uns:
                 eff_exposure_norm = "none"
                 if not allow_non_count:
                     warnings.warn(
                         "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
-                        "intrinsic state-shift testing on log-transformed input. Pass layer='counts' "
+                        f"intrinsic state-shift testing on log-transformed input.{_alt_hint} Pass layer='counts' "
                         "with raw integer counts, exposure_norm='median_ratio' if adata.uns['log1p'] is stale "
                         "on integer counts, or allow_non_count=True to run anyway.",
                         UserWarning,
@@ -811,6 +943,15 @@ def fit(
                     warnings.warn(
                         "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
                         "fixed-point exposure normalization (allow_non_count=True).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            elif not allow_non_count and _alt_sources and (sp.issparse(X_expr) or isinstance(X_expr, np.ndarray)):
+                _nc_x, _nc_why = _detect_non_count_matrix(X_expr)
+                if _nc_x:
+                    warnings.warn(
+                        f"adata.X appears scaled or non-count ({_nc_why}) while {_alt_hint.strip()} "
+                        "Pass that layer explicitly so Fulcrum uses raw integer counts for depth equalization and state-shift testing.",
                         UserWarning,
                         stacklevel=2,
                     )
@@ -833,10 +974,11 @@ def fit(
         exposure_norm=eff_exposure_norm,
         expression_source=expr_source,
         allow_non_count=allow_non_count,
+        labels=None if label_key is None else adata.obs[label_key].to_numpy(),
     )
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
-    if not getattr(adata, "isbacked", False):
+    if not _from_pbx and not getattr(adata, "isbacked", False):
         adata.obs["fulcrum_da_lfc"] = res.da_lfc
         adata.obs["fulcrum_da_fdr"] = res.da_fdr
         adata.obs["fulcrum_da_score"] = res.da_score

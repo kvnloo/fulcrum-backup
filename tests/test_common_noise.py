@@ -92,7 +92,7 @@ def test_the_regression_on_donors_is_what_it_is_said_to_be(monkeypatch, name):
         error, kept = np.sqrt(v[:, s] / t.known), (R - across @ (across.T @ R)) * size
         effect = (b[:, :, s] - zero[:, s]) / error[:, None]
         told = np.vstack([kept, 1 / error])                          # the last row: zero is off by so much
-        penalty = np.diag(np.append(np.full(t.D, k), 0.0))
+        penalty = np.diag(np.concatenate([np.full(t.D, k), np.array([0.0])]))
         before, common, share = np.inf, 0, 1                         # from the effects as they are
         while np.max(np.abs(common - before)) > 1e-10:
             nothing = 1 / (1 + t.one ** (t.q / 2) * np.exp(np.minimum(0.5 * np.square(effect - common).sum(axis=1) / share * (1 - t.one), 50)))         # the probability that nothing changed
@@ -115,7 +115,7 @@ def test_the_regression_on_donors_is_what_it_is_said_to_be(monkeypatch, name):
             L = np.block([[told[:, tell], told[:, tell]], [np.zeros(len(tell)), 1 / error[tell]]])   # every leaf twice: its cells elsewhere, and those in the node, whose effects are off by a shift
             w_ = np.concatenate([w * (1 - own), w * own])
             A = np.linalg.pinv(np.pad(penalty, (0, 1)) + (L * w_) @ L.T)
-            much, x = A @ ((L * w_) @ np.concatenate([effect[tell], effect[tell]])), np.append(told[:, n], 0)
+            much, x = A @ ((L * w_) @ np.concatenate([effect[tell], effect[tell]])), np.concatenate([told[:, n], np.array([0.0])])
             left = min((k + k * x @ A @ x) / (k + df), 1)
             out.append((b[n, :, s] - kept[:, n] @ much[:t.D] * error[n], max(v[n, s] * left, t.floor[n])))                           # never less than counting alone makes it
         return [np.array(a) for a in zip(*out)]

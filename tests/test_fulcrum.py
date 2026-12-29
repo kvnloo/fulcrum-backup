@@ -2526,7 +2526,7 @@ def test_v091_rotation_null_calibration_and_5v1_power():
             use_rep="X_pca", align="none", test_intrinsic=True, allow_non_count=True, n_draws=256, seed=0, device="cpu",
         )
         assert r51.da_sig.sum() == 0
-        # v0.19.0 (P0-3): 5v1 singleton arm (max leverage 5/6 >= 2/3) strictly abstains on both DA and intrinsic state (0% FPR)
+        # v0.19.0: 5v1 singleton arm (conditional FWL residual leverage 0.000 < 0.05) strictly abstains on both DA and intrinsic state (0% FPR)
         assert not r51.state_sig.any()
 
     # 2. Paired 5-donor and 3-vs-3 (alpha=0.05 & 0.10) lognormal-library rotation nulls stay well calibrated
@@ -4241,7 +4241,7 @@ def test_omnibus_q_ge_2_with_counts_emits_depth_warning():
     assert int(r.da_sig.sum()) == 0
     msgs = [str(w.message) for w in wrec if issubclass(w.category, UserWarning)]
     assert not any("without depth thinning" in m.lower() for m in msgs), f"Unexpected v0.14.0 no-equalization warning: {msgs}"
-    assert any("1-DOF" in m or "multi-DOF" in m for m in msgs), f"Missing multi-DOF linear-expression warning; got: {msgs}"
+    assert r.states is not None and not any("linear expression fallback" in m for m in msgs), f"Expected native q>=2 StateTest without fallback warning; got: {msgs}"
 
 
 def test_v0150_eb_wakefield_rank_subtle_gradient():

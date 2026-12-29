@@ -20,6 +20,7 @@ import scipy.sparse as sp
 from scipy.special import ndtri
 
 from ._packed import CompactCSR, ThinnedView, _ChunkBuilder, _delta_dtype, pack_csr_arrays
+from . import _stream
 from .glmm import nuisance_basis
 from .quantize import bounded_map, worker_pool
 
@@ -250,18 +251,24 @@ def _wmed_1d(vals: np.ndarray, w: np.ndarray) -> float:
 
 
 def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: int) -> np.ndarray:
-    """a of y = a[donor] + b[kind] over the cells, mean 0. Uses robust cell-weighted median across populations when M >= 3 so cell-type-specific RNA activation in a minority of populations is not mistaken for global sequencing depth."""
+    """a of y = a[donor] + b[kind] over the cells, mean 0. Restricts to non-empty populations so unused/empty slots never affect the estimate; uses median-initialized Cauchy IRLS across active populations when M_act >= 3."""
     code = donor.astype(np.int64) * M + kind
-    n = np.bincount(code, minlength=D * M).reshape(D, M).astype(np.float64)
+    n_full = np.bincount(code, minlength=D * M).reshape(D, M).astype(np.float64)
+    pop_ok = n_full.sum(axis=0) > 0
+    if not pop_ok.any():
+        return np.zeros(D, dtype=np.float64)
+    n = n_full[:, pop_ok]
+    M_act = int(n.shape[1])
+    y_kind = np.bincount(kind, y, M)[pop_ok]
     share = n / np.maximum(n.sum(axis=0), 1.0)
-    a = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, np.bincount(donor, y, D) - share @ np.bincount(kind, y, M), rcond=1e-10)[0]
+    a = np.linalg.lstsq(np.diag(n.sum(axis=1)) - share @ n.T, np.bincount(donor, y, D) - share @ y_kind, rcond=1e-10)[0]
     a = a - a.mean()
-    if M >= 3:
-        ym = np.bincount(code, weights=y, minlength=D * M).reshape(D, M) / np.maximum(n, 1.0)
-        b = np.zeros(M, dtype=np.float64)
+    if M_act >= 3:
+        ym = (np.bincount(code, weights=y, minlength=D * M).reshape(D, M)[:, pop_ok]) / np.maximum(n, 1.0)
+        b = np.zeros(M_act, dtype=np.float64)
         for _ in range(15):
             prev = a.copy()
-            for m_i in range(M):
+            for m_i in range(M_act):
                 b[m_i] = _wmed_1d(ym[:, m_i] - a, n[:, m_i])
             for d_i in range(D):
                 a[d_i] = _wmed_1d(ym[d_i] - b, n[d_i])
@@ -290,16 +297,26 @@ def means(A: np.ndarray, group: np.ndarray, groups: int, weight: np.ndarray | No
     return np.asarray(sp.csr_matrix((weight, (group, np.arange(len(group)))), shape=(groups, len(group))) @ A) / np.maximum(np.bincount(group, weight, groups), 1)[:, None].astype(A.dtype)
 
 
+def _last(x, scale, lift):
+    # For a pair call _last(x - 1, ...): the two decrements round separately.
+    return np.log1p(scale / (1 + scale * (x - 1))) * lift
+
+
+def _increments(scale, lift):
+    last = _last(np.arange(1, SMALL + 1), scale[:, None], lift[:, None])
+    table = np.concatenate([np.zeros((len(scale), 1)), last], axis=1)
+    pairs = np.concatenate([np.zeros((len(scale), 2)), np.diff(table[:, 1:])], axis=1)
+    return table, pairs
+
+
 def rises(x: np.ndarray, cell: np.ndarray, scale: np.ndarray, lift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """First and second factorial differences of h = lift log(1 + scale x) at positive counts x."""
-    last = lambda x, scale, lift: np.log1p(scale / (1 + scale * (x - 1))) * lift
-    table = np.concatenate([np.zeros((len(scale), 1)), last(np.arange(1, SMALL + 1), scale[:, None], lift[:, None])], axis=1)
-    pairs = np.concatenate([np.zeros((len(scale), 2)), np.diff(table[:, 1:])], axis=1)
+    table, pairs = _increments(scale, lift)
     at = cell * (SMALL + 1) + np.minimum(x, SMALL).astype(np.int64)
     one, two, big = table.ravel()[at], pairs.ravel()[at], np.flatnonzero(x > SMALL)
     y, a, b = x[big], scale[cell[big]], lift[cell[big]]
-    one[big] = last(y, a, b)
-    two[big] = one[big] - last(y - 1, a, b)
+    one[big] = _last(y, a, b)
+    two[big] = one[big] - _last(y - 1, a, b)
     return one, two
 
 
@@ -400,6 +417,10 @@ class Logs:
                 mode = "packed"
             else:
                 mode = "counts"
+        if (mode == "none" and _stream.can_read(self.X)
+                and share.dtype == np.float64 and cells.dtype == genes.dtype == np.uint64
+                and (B is None or not noisy or weight is not None)):
+            return _stream.change(self, share, cells, genes, B, weight, look, noisy)
         step = None if B is None else np.zeros((N, B.shape[1]), dtype=np.float64)
         noise = np.zeros((N, 2), dtype=np.float64)
         held = np.zeros((2, N), dtype=np.float64)
@@ -588,6 +609,8 @@ class Logs:
 
     def noise(self, weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Second-order Last-Penrose-Shanks noise of H per cell and per gene."""
+        if _stream.can_read(self.X):
+            return _stream.noise(self, weight)
         out = np.zeros(self.X.shape[0])
         G = self.X.shape[1]
         def one(k):
@@ -739,16 +762,28 @@ def nearest(Z: np.ndarray, centre: np.ndarray, together: int = 2 ** 26) -> np.nd
     return np.concatenate([np.argmax(Z[i:i + step] @ centre.T - half, axis=1) for i in range(0, len(Z), step)])
 
 
-def stand_in(Z: np.ndarray, donor: np.ndarray, stays: np.ndarray) -> np.ndarray:
+def stand_in(Z: np.ndarray, donor: np.ndarray, stays: np.ndarray, label: np.ndarray | None = None) -> np.ndarray:
     number, Z = np.cumsum(stays) - 1, Z.astype(np.float64)
-    for d in np.unique(donor[~stays]):
-        here = donor == d
-        goes, there = np.flatnonzero(here & ~stays), np.flatnonzero(here & stays)
-        number[goes] = number[there[nearest(Z[goes], Z[there])]]
+    if label is None:
+        for d in np.unique(donor[~stays]):
+            here = donor == d
+            goes, there = np.flatnonzero(here & ~stays), np.flatnonzero(here & stays)
+            number[goes] = number[there[nearest(Z[goes], Z[there])]]
+        return number
+    for k in np.unique(label[~stays]):
+        of_k = label == k
+        any_k = np.flatnonzero(of_k & stays)
+        for d in np.unique(donor[of_k & ~stays]):
+            here = of_k & (donor == d)
+            goes = np.flatnonzero(here & ~stays)
+            there = np.flatnonzero(here & stays)
+            if not len(there):
+                there = any_k if len(any_k) else np.flatnonzero((donor == d) & stays)
+            number[goes] = number[there[nearest(Z[goes], Z[there])]]
     return number
 
 
-def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.ndarray, X0: np.ndarray, seed: int, threads: int):
+def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.ndarray, X0: np.ndarray, seed: int, threads: int, label: np.ndarray | None = None):
     """Equal-depth matching with 2nd-order Shanks noise, van der Corput looks, zero-disk CompactCSR streaming, and canonical-order reductions."""
     N, D, M = len(donor), len(x), int(leaf.max()) + 1
     H = Logs(X, 1.0, threads)
@@ -766,7 +801,6 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         Y = X[at][:, columns]
         Y.sort_indices()
         return Y, Z[at], donor[at], D, np.arange(len(at)) % 10 == 5, 1 / N
-    _s_at = order[np.linspace(0, N - 1, min(N, FEW)).astype(np.int64)]
     scale, power = best_scale(*some(FEW), threads)
     Y, *of_cells = some(ENOUGH)
     Y = Logs(Y, scale, threads, True, power)
@@ -831,7 +865,15 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
         return out_Z, counts, np.where(share < 1, held, rich)
 
     lie = with_fewer(np.minimum(np.percentile(H.depth, SHALLOW) / H.depth, 1.0), 0, counted=False, cal_seed=0)[0]
-    kind = nearest(lie, means(lie[order], leaf[order], M))
+    _centres = means(lie[order], leaf[order], M)
+    if label is None:
+        kind = nearest(lie, _centres)
+    else:
+        kind = np.empty(N, dtype=np.int64)
+        for _k in np.unique(label):
+            _mk = label == _k
+            _lids = np.unique(leaf[_mk])
+            kind[_mk] = _lids[nearest(lie[_mk], _centres[_lids])]
     del lie
     share = differ(kind)
     if share.min() == 1:
@@ -898,9 +940,9 @@ def at_equal_depth(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.
     return look
 
 
-def both_sides_alike(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.ndarray, X0: np.ndarray, seed: int, threads: int):
+def both_sides_alike(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: np.ndarray, X0: np.ndarray, seed: int, threads: int, label: np.ndarray | None = None):
     """Equalize depth and cell counts across all sides of q >= 1 contrasts with van der Corput look anti-correlation."""
-    fewer, D = at_equal_depth(Z, X, donor, leaf, x, X0, seed, threads), len(x)
+    fewer, D = at_equal_depth(Z, X, donor, leaf, x, X0, seed, threads, label=label), len(x)
     order = np.lexsort((np.bincount(donor, totals(X), D), np.bincount(donor, minlength=D)))
     donor, x, X0 = np.argsort(order)[donor], x[order], X0[order]
     crowd = lambda n: np.clip(np.rint(alike(n, x, X0)), 1, n).astype(np.int64)
@@ -918,7 +960,15 @@ def both_sides_alike(Z: np.ndarray, X, donor: np.ndarray, leaf: np.ndarray, x: n
         at = at[np.lexsort((turned(anew(cells[at], seed, 1), number), donor[at]))]
         n_cur = np.bincount(donor[at], minlength=D)
         stays[at[np.arange(len(at)) - np.repeat(np.cumsum(n_cur) - n_cur, n_cur) >= np.repeat(crowd(n_cur), n_cur)]] = False
-        return (places, counts, slice(None), slice(None)) if stays.all() else (places[stays], counts, stays, stand_in(places, donor, stays))
+        if label is not None and not stays.all():
+            for _k in np.unique(label):
+                if not stays[label == _k].any():
+                    _cand = at[label[at] == _k]
+                    if len(_cand):
+                        stays[_cand[0]] = True
+                    else:
+                        stays[np.flatnonzero(label == _k)[0]] = True
+        return (places, counts, slice(None), slice(None)) if stays.all() else (places[stays], counts, stays, stand_in(places, donor, stays, label=label))
 
     def drop_embed_state():
         if fewer is not None and hasattr(fewer, "drop_embed_state"):

@@ -289,7 +289,7 @@ class Abundance:
         self.look_of = np.zeros(self.T, dtype=np.int64) if look_of is None else np.asarray(look_of, dtype=np.int64)
         self.first = np.concatenate([[0], np.cumsum(M)])             # leaf of all trees at which a tree begins
         self.leaves = np.concatenate([np.arange(m) + s for m, s in zip(M, self.start)])
-        at, one = leaf + self.first[:-1], np.zeros(self.first[-1], dtype=np.int64)                   # a cell of every leaf
+        at, one = leaf + self.first[:-1], np.full(self.first[-1], order[0], dtype=np.int64)          # a cell of every leaf; for a leaf that has none a cell that hangs on the cells alone
         for t in range(self.T):
             one[at[order[::-1], t]] = order[::-1]
         self.watched = at[np.union1d(order[::max(len(order) // WATCHED, 1)], one)]                   # some cells x trees: leaf among all
@@ -314,6 +314,13 @@ class Abundance:
         # the contrast, such that what the nuisance design leaves of it is in units of twice its standard deviation: 1 between two groups of the same size
         U, s, _ = np.linalg.svd(X0, full_matrices=False)
         U = U[:, s > 1e-10 * max(s[0], 1e-300)] if len(s) else U[:, :0]
+        if self.unit.max() + 1 == self.D:
+            # samples of which the nuisance design leaves one number and its negative, as of the two of a pair, belong together, too: with two signs it would vanish or double by chance
+            left = np.eye(self.D) - U @ U.T
+            size = np.sqrt(np.maximum(np.diag(left), 0))
+            some = size > 1e-6                                       # of the sample of a donor that gave only one nothing is left: it goes with nobody
+            twins = np.outer(some, some) & (np.abs(left) >= (1 - 1e-6) * np.outer(size, size))
+            self.unit = np.unique((twins | np.eye(self.D, dtype=bool)).argmax(axis=1), return_inverse=True)[1]
         B, s, turn = np.linalg.svd(Xt - U @ (U.T @ Xt), full_matrices=False)
         some = s > 1e-9 * max(float(np.abs(Xt).max()), 1e-300) * math.sqrt(self.D)
         self.q = int(some.sum())
@@ -447,7 +454,7 @@ class Abundance:
             g["told"] = told_g
             g["basis"] = np.column_stack([Q_g, np.zeros(D)])
             g["untold"] = np.maximum(np.square(left[an]).sum(axis=1) - np.square(told_g[:-1]).sum(axis=0), 0.0)
-            g["ridge"] = np.diag(np.append(np.full(Q_g.shape[1], self.common), 0.0))
+            g["ridge"] = np.diag(np.concatenate([np.full(Q_g.shape[1], self.common), np.array([0.0])]))
             g["pairs"] = pairs(told_g[:, node_to_g[at_g]])
             g["under_loc"] = [(some, node_to_g[some], u) for some, u in g["under"]]
             g["share"] = None
@@ -578,8 +585,8 @@ class Abundance:
             y_mat = np.empty((S, len(told_t), self.q), dtype=f)
             common = np.zeros_like(t)
             count = np.empty((S, len(tips)), dtype=f)
-            moving, share = np.arange(S), f(1)
-            for _ in range(MOST):
+            moving, share, step, last = np.arange(S), f(1), np.ones(S, dtype=f), np.zeros_like(t)
+            for turn in range(1, MOST + 1):
                 same = np.full((len(tell) + 1, len(moving)), np.inf, dtype=f)
                 same[:-1] = 1 / (1 + np.exp(np.minimum(f(0.5) * (self.q * np.log(one) + np.square(t[moving] - common[moving]).sum(axis=1).T / share * (1 - one)), f(50))))
                 for node, parent in ways:
@@ -603,13 +610,22 @@ class Abundance:
                     now = (beta.transpose(0, 2, 1) @ told_t + (beta.transpose(0, 2, 1) @ E_pad[moving]) @ Z_t[moving]) * scale_t[moving][:, None]
                 else:
                     now = beta.transpose(0, 2, 1) @ told_t * scale_t[moving][:, None]
-                still, common[moving] = np.abs(now - common[moving]).max(axis=(1, 2)) < STILL, now
+                off = now - common[moving]
+                still = np.abs(off).max(axis=(1, 2)) < STILL
+                if turn > 1:                                         # the last two turns say how far to go (Irons and Tuck 1969): all the way, less where that would swing, and at least 1/turn of it
+                    bend = off - last[moving]
+                    part = -step[moving] * (last[moving] * bend).sum(axis=(1, 2)) / np.maximum(np.square(bend).sum(axis=(1, 2)), f(1e-30))
+                    step[moving] = np.where(part > 0, np.clip(part, f(1 / turn), f(1)), f(1))
+                last[moving] = off
+                common[moving] += step[moving, None, None] * off
                 if draw is None:
                     A_m = np.linalg.solve(M_m.astype(np.float64) + ridge_g, whole[:len(moving)]).astype(f)
                     g["share"] = np.maximum(left_var(forms(A_m, told_t), tell_loc, tell), 0.05)
                     if len(self._groups) == 1:
                         self.share = g["share"]
-                share = g["share"].astype(f, copy=False)
+                    share = share + step[0] * (g["share"].astype(f, copy=False) - share)                  # what is left of the variances is told in the same turns, and goes along
+                else:
+                    share = g["share"].astype(f, copy=False)
                 moving = moving[~still]
                 if not len(moving):
                     break

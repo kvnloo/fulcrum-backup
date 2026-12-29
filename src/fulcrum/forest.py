@@ -37,9 +37,10 @@ class Look:
     tree: Tree | None = None
     birth: np.ndarray | None = None                  # (cells,) share of a cell's population that has no counterpart in other donors
     moved: np.ndarray | None = None                  # (cells,) how far a cell was moved
+    label: np.ndarray | None = None                  # (cells,) annotated types, numbered from 0, if they are given
 
     @classmethod
-    def at(cls, Z: np.ndarray, donor: np.ndarray, D: int, order: np.ndarray) -> Look:
+    def at(cls, Z: np.ndarray, donor: np.ndarray, D: int, order: np.ndarray, label: np.ndarray | None = None) -> Look:
         n = np.bincount(donor, minlength=D)
         depth, votes = effective_depth(n)
         # Where the leaves are is put to the vote. A donor with more cells than the effective depth has as many votes as one of that depth, or what is peculiar to it would get leaves of its
@@ -54,7 +55,7 @@ class Look:
         del X
         w_out = np.empty_like(w)
         w_out[order] = w
-        return cls(places_out, w_out, donor, n, depth, votes, origin, order, birth=np.zeros(len(Z)), moved=np.zeros(len(Z)))
+        return cls(places_out, w_out, donor, n, depth, votes, origin, order, birth=np.zeros(len(Z)), moved=np.zeros(len(Z)), label=label)
 
     def plant(self, weights: np.ndarray | None = None, places: np.ndarray | None = None, threads: int = 1, cells: np.ndarray | None = None, phase: int = 0) -> list[Tree]:
         """Trees of the cells: one of them as they are, or one for every row of weights of the donors. places: if they are others (trees x cells x coordinates)."""
@@ -64,7 +65,7 @@ class Look:
         else:
             W = w * weights[:, d]
             W, votes = W / W.sum(axis=1, keepdims=True), np.full(len(W), self.votes * EVEN / (EVEN + 1))                             # what such weights are worth (Kish)
-        trees = plant(X, W, votes, d, self.n, self.depth, threads, cells, phase=phase)
+        trees = plant(X, W, votes, d, self.n, self.depth, threads, cells, phase=phase, label=None if self.label is None else self.label[self.order])
         for tree in trees:
             leaf = np.empty_like(tree.leaf)
             leaf[self.order] = tree.leaf
@@ -185,5 +186,6 @@ class Forest:
         L, l = len(self.looks), self.of[k]
         look = self.looks[l]
         places, out = look.places if k < L or L == 1 else self._seen(l, l + L * self.of[L:k].count(l)), np.empty((len(look.order), values.shape[1]))
-        out[look.order] = self.trees[k].spread_out(places[look.order], values, torch_dev=torch_dev)                       # in this order: the same to the last digit, whatever the order of the table
+        label = None if look.label is None else look.label[look.order]
+        out[look.order] = self.trees[k].spread_out(places[look.order], values, torch_dev=torch_dev, label=label)          # in this order: the same to the last digit, whatever the order of the table
         return out

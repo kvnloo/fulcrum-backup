@@ -329,6 +329,7 @@ class Tree:
     reference: np.ndarray        # (leaves,) as how many independent populations it counts where zero is looked for, sums to 1
     heat: tuple                  # eigenvalues and eigenvectors of the Laplacian of the overlaps, and the time for which heat flows
     least: float                 # memberships below this are none
+    label: np.ndarray | None = None                  # (leaves,) the annotated type all of whose cells it holds, if types are given
 
     def __len__(self) -> int:
         return len(self.share)
@@ -387,9 +388,12 @@ class Tree:
             self._turned_cache = cached
         return cached
 
-    def _memberships_block(self, X: np.ndarray, torch_dev=None, need_after: bool = False):
-        """Exact memberships for a chunk X: returns (P_dense, (top, after)) when average active leaves >= 16 (BLAS-optimal), else (None, (cell, leaf, p, top, after))."""
+    def _memberships_block(self, X: np.ndarray, torch_dev=None, need_after: bool = False, label: np.ndarray | None = None):
+        """Exact memberships for a chunk X: returns (P_dense, (top, after)) when average active leaves >= 16 (BLAS-optimal), else (None, (cell, leaf, p, top, after)).
+        label: annotated types of the cells, if they are given. A cell belongs to leaves of its own type alone; the leaf after the likeliest one may be any."""
         turned, turned32 = self._turned()
+        other = None if label is None else label[:, None] != self.label
+        own = lambda lp, rows: lp if other is None else np.where(other[rows], -np.inf, lp)
         def full(A: np.ndarray) -> np.ndarray:
             buf = np.empty((len(A), A.shape[1] + 2), dtype=A.dtype)
             buf[:, :-2] = A
@@ -412,12 +416,23 @@ class Tree:
                 torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         else:
             lp = full(X) @ turned32
+        if other is not None:
+            everywhere = lp.copy() if need_after else None
+            has_own = ~other.all(axis=1)
+            lp[other & has_own[:, None]] = -np.inf
         top = lp.argmax(axis=1)
         best = lp[each, top]
         lp -= best[:, None]
         mask = lp > log_least
         nnz = int(mask.sum())
         after = None
+
+        def beside(after):
+            """the likeliest leaf after the first, of whatever type"""
+            if other is None or not need_after:
+                return after
+            everywhere[each, top] = -np.inf
+            return everywhere.argmax(axis=1)
         if nnz * 20 >= len(X) * len(self):
             lp[each, top] = -np.inf
             if need_after:
@@ -432,9 +447,9 @@ class Tree:
                     with torch.no_grad():
                         xc = torch.as_tensor(full(X[close].astype(np.float64)), dtype=torch.float64, device=torch_dev)
                         tc = torch.as_tensor(turned, dtype=torch.float64, device=torch_dev)
-                        first = (xc @ tc).cpu().numpy().argmax(axis=1)
+                        first = own((xc @ tc).cpu().numpy(), close).argmax(axis=1)
                 else:
-                    first = (full(X[close].astype(np.float64)) @ turned).argmax(axis=1)
+                    first = own(full(X[close].astype(np.float64)) @ turned, close).argmax(axis=1)
                 if need_after:
                     after[close] = np.where(first == after[close], top[close], after[close])
                 top[close] = first
@@ -450,7 +465,7 @@ class Tree:
                 P /= P.sum(axis=1, keepdims=True)
                 P[P <= self.least] = np.float32(0.0)
             P /= P.sum(axis=1, keepdims=True)
-            return P, (top, after)
+            return P, (top, beside(after))
         cell, leaf = np.divmod(np.flatnonzero(mask), len(self))
         diff = lp[cell, leaf]
         if need_after or float(log_least) >= -CLOSE:
@@ -470,9 +485,9 @@ class Tree:
                 with torch.no_grad():
                     xc = torch.as_tensor(full(X[close].astype(np.float64)), dtype=torch.float64, device=torch_dev)
                     tc = torch.as_tensor(turned, dtype=torch.float64, device=torch_dev)
-                    first = (xc @ tc).cpu().numpy().argmax(axis=1)
+                    first = own((xc @ tc).cpu().numpy(), close).argmax(axis=1)
             else:
-                first = (full(X[close].astype(np.float64)) @ turned).argmax(axis=1)
+                first = own(full(X[close].astype(np.float64)) @ turned, close).argmax(axis=1)
             if need_after:
                 after[close] = np.where(first == after[close], top[close], after[close])
             top[close] = first
@@ -481,9 +496,9 @@ class Tree:
             p /= np.bincount(cell, p, len(X)).astype(np.float32)[cell]
             some = p > self.least
             cell, leaf, p = cell[some], leaf[some], p[some]
-        return None, (cell, leaf, p / np.bincount(cell, p, len(X)).astype(np.float32)[cell], top, after)
+        return None, (cell, leaf, p / np.bincount(cell, p, len(X)).astype(np.float32)[cell], top, beside(after))
 
-    def spread_out(self, X: np.ndarray, values: np.ndarray, torch_dev=None) -> np.ndarray:
+    def spread_out(self, X: np.ndarray, values: np.ndarray, torch_dev=None, label: np.ndarray | None = None) -> np.ndarray:
         """Values of the leaves (leaves x columns) seen from every cell, by its memberships."""
         if len(self) == 1:
             return np.repeat(values, len(X), axis=0)
@@ -491,7 +506,7 @@ class Tree:
         vals64 = np.ascontiguousarray(values, dtype=np.float64)
         for s in range(0, len(X), 2 * TOGETHER):
             x_s = X[s:s + 2 * TOGETHER]
-            P, sparse_res = self._memberships_block(x_s, torch_dev=torch_dev)
+            P, sparse_res = self._memberships_block(x_s, torch_dev=torch_dev, label=None if label is None else label[s:s + 2 * TOGETHER])
             if P is not None:
                 # Chunked float64 matmul avoids allocating a full (4096 x M) float64 copy!
                 for r0 in range(0, len(x_s), 512):
@@ -504,10 +519,12 @@ class Tree:
         return out
 
 
-def plant(X: np.ndarray, W: np.ndarray, votes: np.ndarray, donor: np.ndarray, n: np.ndarray, depth: float, threads: int = 1, cells: np.ndarray | None = None, phase: int = 0) -> list[Tree]:
+def plant(X: np.ndarray, W: np.ndarray, votes: np.ndarray, donor: np.ndarray, n: np.ndarray, depth: float, threads: int = 1, cells: np.ndarray | None = None, phase: int = 0,
+          label: np.ndarray | None = None) -> list[Tree]:
     """Grow trees and share out the cells among their leaves. X: cells x coordinates (or trees x cells x coordinates), less their mean; W, votes: weights of the cells in every tree (trees x cells),
     and their evidence; donor: of every cell, n: cells of the donors, depth: effective number of cells per donor. The smallest leaf has a vote of every donor. cells: on how many cells every tree is
-    grown, if not on all: drawn by their weights, others for every tree. All are shared out."""
+    grown, if not on all: drawn by their weights, others for every tree. All are shared out. label: annotated types of the cells, numbered from 0, if they are given: every
+    type is then divided by itself."""
     N, K, places = X.shape[-2], X.shape[-1], (lambda t: X if X.ndim == 2 else X[t])
     cells = np.minimum(np.full(len(W), N) if cells is None else cells, N)
     out, t = [], 0
@@ -516,17 +533,35 @@ def plant(X: np.ndarray, W: np.ndarray, votes: np.ndarray, donor: np.ndarray, n:
         some = range(t, min(end, len(W)))
         # at even steps along the cells, donor by donor and from the middle outwards: of every donor and from every distance as many as their weight says
         own = [None if cells[s] == N else np.minimum(np.searchsorted(np.cumsum(W[s]), (np.arange(cells[s]) + GOLDEN * (phase + s + 1) % 1) / cells[s] * W[s].sum()), N - 1) for s in some]
+        if label is not None:                                        # of a type that a tree has not come upon it sees all cells
+            own = [None if rows is None else np.sort(np.concatenate([rows, np.flatnonzero(np.bincount(label[rows], minlength=label.max() + 1)[label] == 0)])) for rows in own]
         evidence = np.array([votes[s] if rows is None else 1 / (1 / votes[s] + 1 / len(rows)) for s, rows in zip(some, own)])
-        leaves = grow([places(s) if rows is None else places(s)[rows] for s, rows in zip(some, own)], [W[s] if rows is None else np.full(len(rows), 1.0 / len(rows)) for s, rows in zip(some, own)],
-                      evidence, min(1.0 / max(depth, 2.0), 0.5), threads)
+        Xs, Ws = [places(s) if rows is None else places(s)[rows] for s, rows in zip(some, own)], [W[s] if rows is None else np.full(len(rows), 1.0 / len(rows)) for s, rows in zip(some, own)]
+        least = min(1.0 / max(depth, 2.0), 0.5)
+        leaves = grow(Xs, Ws, evidence, least, threads) if label is None else grow_apart(Xs, Ws, evidence, least, threads, [label if rows is None else label[rows] for rows in own])
+        del Xs, Ws
         with worker_pool(threads) as pool:
-            out += pool.map(lambda s: share_out(places(s), W[s], leaves[s - t], donor, n, depth, own[s - t]), some)
+            out += pool.map(lambda s: share_out(places(s), W[s], leaves[s - t], donor, n, depth, own[s - t], label), some)
         t = some[-1] + 1
     return out
 
 
-def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray, n: np.ndarray, depth: float, seen: np.ndarray | None = None) -> Tree:
-    """The tree of these leaves. leaf: of all cells, or of those that it was grown on (seen: which, each of the same weight)."""
+def grow_apart(X: list, W: list, votes: np.ndarray, least: float, threads: int, labels: list) -> list[np.ndarray]:
+    """As grow, but no leaf holds cells of two types: a tree in every type of every tree, whose leaves are numbered on. A type keeps its share of the weight, so leaves are as fine as without types."""
+    parts = [np.split(np.argsort(label, kind="stable"), np.cumsum(np.unique(label, return_counts=True)[1])[:-1]) for label in labels]
+    alone = [[a[at] for a, those in zip(all_, parts) for at in those] for all_ in (X, W)]
+    grown, out = iter(grow(*alone, np.repeat(votes, [len(those) for those in parts]), least, threads)), []
+    for label, those in zip(labels, parts):
+        leaf, M = np.empty(len(label), dtype=np.int32), 0
+        for at in those:
+            leaf[at] = next(grown) + M
+            M = int(leaf[at].max()) + 1
+        out.append(leaf)
+    return out
+
+
+def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray, n: np.ndarray, depth: float, seen: np.ndarray | None = None, label: np.ndarray | None = None) -> Tree:
+    """The tree of these leaves. leaf: of all cells, or of those that it was grown on (seen: which, each of the same weight). label: annotated types of all cells, if they are given."""
     M, D, K, order = int(leaf.max()) + 1, len(n), X.shape[1], np.argsort(leaf, kind="stable")
     count = np.bincount(leaf, minlength=M)
     end, Y, q = np.cumsum(count), X[order if seen is None else seen[order]], w[order].astype(np.float32) if seen is None else np.full(len(seen), 1.0 / len(seen), dtype=np.float32)
@@ -541,12 +576,15 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
         spread[j], dims[j] = max(one / max(K, 1), 1e-12), min(max(one * one / two, 1.0), K) if one > 1e-30 and two > 1e-30 else 1.0
     if M >= 3:
         spread = smyth_eb_shrink(spread, np.maximum((count - 1.0) * dims, 1.0))[0]
+    type_of = None if label is None else np.empty(M, dtype=label.dtype)
+    if label is not None:
+        type_of[leaf] = label if seen is None else label[seen]
     if seen is not None:
         leaf = np.zeros(len(X), dtype=leaf.dtype)
     unit = max(float(np.median(spread)), 1e-12)
     spread, share = np.maximum(spread, 1e-6 * unit), share / share.sum()
     prior = np.log(np.maximum(share, 1e-30)) - 0.5 * K * np.log(spread / unit) - np.square(centre).sum(axis=1) * 0.5 / spread
-    tree = Tree(leaf, centre, spread, prior, share, n[:, None].astype(np.float64), n[:, None].astype(np.float64), np.ones((1, 1)), np.empty((0, 2), dtype=np.int64), np.ones(1), np.ones(1), (np.zeros(1), np.ones((1, 1)), 1.0), 1.0 / max(depth, 2.0) / M)
+    tree = Tree(leaf, centre, spread, prior, share, n[:, None].astype(np.float64), n[:, None].astype(np.float64), np.ones((1, 1)), np.empty((0, 2), dtype=np.int64), np.ones(1), np.ones(1), (np.zeros(1), np.ones((1, 1)), 1.0), 1.0 / max(depth, 2.0) / M, type_of)
     if M > 1:
         C, C2, G, G_tri_acc, between, w = np.zeros((D, M), dtype=np.float64), np.zeros((D, M), dtype=np.float64), np.zeros((M, M), dtype=np.float64), None, np.zeros((M, M), dtype=np.float64), w.astype(np.float32)
         C_flat, C2_flat, centre32 = C.ravel(), C2.ravel(), centre.astype(np.float32)
@@ -555,7 +593,7 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
             n_x = len(x)
             d_s = donor[s:s + n_x]
             w_s = w[s:s + n_x]
-            P, sparse_res = tree._memberships_block(x, need_after=True)
+            P, sparse_res = tree._memberships_block(x, need_after=True, label=None if label is None else label[s:s + n_x])
             if P is not None:
                 first, after = sparse_res
                 leaf[s:s + n_x] = first
@@ -587,7 +625,7 @@ def share_out(X: np.ndarray, w: np.ndarray, leaf: np.ndarray, donor: np.ndarray,
         tree.counts, tree.squares, tree.overlap = C, C2, G
         tree.mass = (tree.counts / n[:, None]).mean(axis=0)
         np.fill_diagonal(between, np.bincount(leaf, w, M) - between.sum(axis=1))
-        tree.merges = overlap_tree(between, centre, spread)
+        tree.merges = overlap_tree(between, centre, spread, tree.label)
         tree.reference, *heat = compute_heat_trace_weights(G, tree.mass, depth, C_leaf=tree.counts, donor_counts=n, walkers=2)
         tree.heat = tuple(heat)
     return tree

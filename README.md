@@ -1,4 +1,4 @@
-# Fulcrum (v0.19.0)
+# Fulcrum (v0.20.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf) *(the paper covers v0.12.0; later changes are in [CHANGELOG.md](CHANGELOG.md) and [docs/DEPTH_AND_EXPRESSION.md](docs/DEPTH_AND_EXPRESSION.md))*
 
@@ -11,6 +11,73 @@ https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 Fulcrum asks two questions of every region of a single-cell manifold: did these cells become more or less common (differential abundance, DA), and did their gene expression change (intrinsic state shift)? It is cluster-free, has zero dataset-specific tuning knobs, and scales to millions of cells and thousands of donors on CPU or GPU.
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
+
+## What's new in v0.20.0
+
+Fulcrum v0.20.0 combines an optional zero-ABI Cython sparse count reader (`_trellis`) and exact monotone binary-search CDF evaluation with opt-in cell-type partitioning (`labels=` / `label_key=`), native multi-group (`q >= 2`) count expression testing (`StateTest`), bit-exact real-cohort NVIDIA GPU alignment parity, joint Irons–Tuck settling (`1/2/4/8`-thread, row-shuffle, and group-swap invariance), `[Z, 0...0]` zero-padding and `Z + 1e12` float64 shift invariance, and zero-dependency native `.pbx` ingestion.
+
+![Fulcrum v0.20.0 stacked speedups, GPU and invariance parity, optional cell-type labels, multi-group calibration, and .pbx ingestion](figures/fig10_v0200_labels_speed_pbx.png)
+
+- **Optional cell-type partitioning (`labels=` / `label_key=`):** Pass `label_key="cell_type"` to `fulcrum.fit()` (or `labels=` to `fit_arrays()`) to keep trees, memberships, donor alignment, overlap merging, and depth/cell-count stand-in matching strictly within each annotated cell type while keeping one shared global compositional zero (`0` label mismatches on real `TMS`, `Kong`, and `Wilk`; `0/20` unaffected-lineage collider bleed). The accuracy gain from `labels=` applies when the shifting population aligns with the supplied annotation boundaries; when supplied labels are noisy or disagree with the shifting sub-lineage (e.g., 30% random cell mislabeling across 48 cohorts in the standalone `labels=` evaluation), `labels=` remains null-calibrated (`2.9%` of `384` unchanged studies) with accuracy near label-free Fulcrum (`0.52` vs `0.51` AUPRC).
+- **Native multi-group expression (`q >= 2`) & zero-dependency `.pbx` ingestion:** Multi-DoF contrasts run `GL(q)`-invariant count `StateTest` (`0/120` DA, `6/120 [5.0%]` State, `0/120` Gene across 6 multi-group null regimes; on a planted 4-group expression shift, `100%` changed-cell recall, `25/25` DE genes, `0.0` `GL(3)` diff, and `25%` unchanged-cell call rate). Pass a `.pbx` path, HTTP(S) URL, or list of `.pbx` paths directly to `fulcrum.fit()` or `fulcrum.read_pbx()` with zero new mandatory dependencies (`0.0` bit-exact parity vs manual `AnnData` on synthetic `.pbx` suites, `3/3` real `.pbx` files verified for cell-vs-gene stream agreement, and all 7 held-back legacy blocks stripped).
+- **Compiled speed with effortless pure-Python fallback:** Prebuilt multi-platform wheels (`cibuildwheel`, Linux `x86_64`/`aarch64` & macOS `arm64`/`x86_64`, Python 3.10–3.13) ship the optional native reader, while `FULCRUM_PURE_PYTHON=1` and Cython-free/compiler-free installs fall back transparently to bit-identical NumPy. Verified clean on `numpy 2.6.0` + `pandas 3.1.2` (`-W error`) and inside a hard `8 GiB` memory cgroup on `1.26M × 2,000` (`1.84B` non-zero counts: `4.177 GiB` peak RAM in `265.4 s`, `0` DA FP, `0` State FP, `0` temp files).
+- **Honest trade-offs & scope:** `Wilk` 50 `3×`-thinned real-cell nulls moved `0 -> 1/50` DA and `0 -> 2/50` State (both well below 5%), `Wilk` scaled 5-seed State flips moved `0.00% -> 1.08%`, `10D 600k` uniform-ball wall moved `99.17 -> 104.43 s` (`+5.3%`), and backed `Kong`/`Perez` peak RAM moved `+27.8 MB` / `+0.026 GiB`. The `>50%` one-sided abundance warning is diagnostic only and never alters statistical calls.
+
+### Same-Machine Paired Benchmarks (v0.19.0 vs v0.20.0)
+
+| Metric | v0.19.0 | v0.20.0 |
+|---|---:|---:|
+| 6-regime mean AUPRC | 0.8219 | 0.8219 |
+| 39-run mean AUPRC | 0.8123 | 0.8123 |
+| 6-regime mean AUROC | 0.8763 | 0.8763 |
+| 39-run mean F1 | 0.6712 | 0.6712 |
+| Rare population mean AUPRC | 0.6790 | 0.6790 |
+| Wilk >50% majority-shift AUROC | 0.9597 | 0.9597 |
+| Dann 25k AUPRC | 0.9368 | 0.9368 |
+| Dann 25k F1 | 0.8448 | 0.8448 |
+| 50 real-donor perms (DA FP / 50) | 2 | 2 |
+| 50 real-donor perms (State FP / 50) | 0 | 0 |
+| Wilk 50 3x-thinned real cells (DA FP / 50) | 0 | 1 |
+| Wilk 50 3x-thinned real cells (State FP / 50) | 0 | 2 |
+| Kong 50 3x-thinned real cells (DA FP / 50) | 3 | 3 |
+| Kong 50 3x-thinned real cells (State FP / 50) | 0 | 0 |
+| 500k backed 3x Poisson null (DA FP) | 0 | 0 |
+| 500k backed 3x Poisson null (State FP) | 0 | 0 |
+| Dann 25k row-shuffle flips | 0 | 0 |
+| Dann 25k 5-seed max flips | 4 | 4 |
+| Wilk 44k unscaled 5-seed DA flip % | 2.00% | 1.50% |
+| Wilk 44k unscaled 5-seed State flip % | 11.27% | 8.99% |
+| Wilk 44k scaled 5-seed DA flip % | 0.71% | 0.76% |
+| Wilk 44k scaled 5-seed State flip % | 0.00% | 1.08% |
+| Kong 32k 5-seed DA flip % | 0.21% | 0.21% |
+| Kong 32k 5-seed State flip % | 2.95% | 2.95% |
+| TMS 2.8k 5-seed DA flip % | 0.99% | 0.99% |
+| TMS 2.8k 5-seed State flip % | 0.00% | 0.00% |
+| Dann 25k group-swap flips | 0 | 0 |
+| 10D 600k uniform ball DA FP | 0 | 0 |
+| 1M 10D Gaussian null DA FP | 0 | 0 |
+| TMS 2.8k backed raw-UMI wall (s) | 28.00 | 27.19 |
+| TMS 2.8k backed peak RAM (MB) | 972.5 | 783.6 |
+| Kong 32k backed raw-UMI wall (s) | 88.56 | 73.87 |
+| Kong 32k backed peak RAM (MB) | 1681.4 | 1709.2 |
+| Wilk 44k backed raw-UMI wall (s) | 148.15 | 135.88 |
+| Wilk 44k backed peak RAM (MB) | 1697.8 | 1680.8 |
+| 500k x 1,000 backed 3x wall (s) | 38.81 | 17.68 |
+| 500k x 1,000 backed 3x peak RAM (MB) | 2693.3 | 1458.9 |
+| Wilk 44k unscaled 5-seed mean wall (s) | 257.19 | 126.09 |
+| Kong 32k 5-seed mean wall (s) | 160.51 | 112.98 |
+| 4D 300k uniform ball wall (s) | 354.38 | 345.80 |
+| 4D 300k uniform ball peak RAM (GiB) | 7.454 | 7.964 |
+| 10D 600k uniform ball wall (s) | 99.17 | 104.42 |
+| 10D 600k uniform ball peak RAM (GiB) | 1.874 | 1.935 |
+| 1M 10D PCA-only wall (s) | 5.18 | 5.27 |
+| 1M 10D PCA-only peak RAM (GiB) | 0.964 | 0.985 |
+| Real Perez 1.26M x 30k backed wall (s) | 2763.17 | 2547.82 |
+| Real Perez 1.26M x 30k backed RAM (GiB) | 12.825 | 12.851 |
+| NVIDIA L4 Wilk 44k CPU vs GPU flips | 20 | 0 |
+| NVIDIA L4 Wilk 44k max FDR diff | 0.0714 | 0.0000 |
+| NVIDIA L4 Kong 32k CPU vs GPU flips | 5 | 0 |
+| NVIDIA L4 Kong 32k max FDR diff | 0.1067 | 0.0000 |
 
 ## What's new in v0.19.0
 
@@ -479,7 +546,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.19.0},
+  version = {0.20.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

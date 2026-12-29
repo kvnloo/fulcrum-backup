@@ -16,6 +16,8 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 
+from . import _stream
+
 _X_LUT = np.zeros(256, dtype=np.uint8)
 _G_LUT = np.zeros(256, dtype=np.int32)
 for _q in range(1, 256):
@@ -231,6 +233,8 @@ class CompactCSR:
         i, j = max(0, int(i)), min(self.shape[0], int(j))
         if j <= i:
             return sp.csr_matrix((0, self.shape[1]), dtype=self.dtype)
+        if _stream.can_read(self):
+            return _stream.read(self, np.arange(i, j, dtype=np.int64))
         if self._row_mask is not None:
             mask_sl = self._row_mask[i:j]
             if not mask_sl.any():
@@ -308,6 +312,8 @@ class CompactCSR:
     def gather_csr(self, rows: np.ndarray) -> sp.csr_matrix:
         """Materialize arbitrary row indices respecting any active row_mask."""
         rows = np.asarray(rows, dtype=np.int64)
+        if _stream.can_read(self):
+            return _stream.read(self, rows)
         if rows.size:
             if (rows < 0).any():
                 rows = np.where(rows < 0, rows + self.shape[0], rows)
@@ -481,15 +487,25 @@ class CompactCSR:
                 if some.any():
                     row_totals[r0:r1][some] = np.add.reduceat(c_dat, c_ind[:-1][some], dtype=np.float64)
                     row_pos[r0:r1][some] = np.add.reduceat((c_dat > 0).astype(np.int32), c_ind[:-1][some], dtype=np.int32)
-                u_dat = c_dat.astype(np.uint64)
-                h0 = _mixed64(sp.csr_matrix((_mixed64(u_dat), c_idx, c_ind), shape=(m, G)) @ ones_g)
-                cell_h0[r0:r1] = h0
-                raw_gene_sum = (raw_gene_sum + (sp.csr_matrix((u_dat, c_idx, c_ind), shape=(m, G)).T @ h0)).astype(np.uint64, copy=False)
-
-                q_c, dc_c, dx_c = pack_csr_arrays(c_idx, c_dat, c_ind, G)
-                if q_pre is not None and nnz_acc + c_nnz <= len(q_pre):
-                    q_pre[nnz_acc : nnz_acc + c_nnz] = q_c
+                direct = q_pre is not None and nnz_acc + c_nnz <= len(q_pre)
+                if _stream.can_pack(c_dat, G):
+                    q_c = q_pre[nnz_acc : nnz_acc + c_nnz] if direct else np.empty(c_nnz, np.uint8)
+                    dc_c, dx_c, offsets = _stream.pack(
+                        c_ind, c_idx, c_dat, q_c, cell_h0[r0:r1], raw_gene_sum, _delta_dtype(G)
+                    )
                 else:
+                    u_dat = c_dat.astype(np.uint64)
+                    h0 = _mixed64(sp.csr_matrix((_mixed64(u_dat), c_idx, c_ind), shape=(m, G)) @ ones_g)
+                    cell_h0[r0:r1] = h0
+                    raw_gene_sum = (raw_gene_sum + (sp.csr_matrix((u_dat, c_idx, c_ind), shape=(m, G)).T @ h0)).astype(np.uint64, copy=False)
+                    q_c, dc_c, dx_c = pack_csr_arrays(c_idx, c_dat, c_ind, G)
+                    if direct:
+                        q_pre[nnz_acc : nnz_acc + c_nnz] = q_c
+                    e_cnt = np.zeros(m, dtype=np.int64)
+                    if some.any():
+                        e_cnt[some] = np.add.reduceat((q_c == 0).astype(np.int64), c_ind[:-1][some])
+                    offsets = np.cumsum(e_cnt)
+                if not direct:
                     if q_pre is not None:
                         q_b = _ChunkBuilder(np.uint8)
                         q_b.append(q_pre[:nnz_acc].copy())
@@ -497,12 +513,7 @@ class CompactCSR:
                     q_b.append(q_c)
                 dc_b.append(dc_c)
                 dx_b.append(dx_c)
-
-                e_cnt = np.zeros(m, dtype=np.int64)
-                if some.any():
-                    e_cnt[some] = np.add.reduceat((q_c == 0).astype(np.int64), c_ind[:-1][some])
-                np.cumsum(e_cnt, out=esc_ptr[r0 + 1 : r1 + 1])
-                esc_ptr[r0 + 1 : r1 + 1] += esc_acc
+                esc_ptr[r0 + 1 : r1 + 1] = offsets + esc_acc
                 esc_acc = int(esc_ptr[r1])
             else:
                 esc_ptr[r0 + 1 : r1 + 1] = esc_acc
@@ -589,6 +600,8 @@ class ThinnedView:
         return sp.csr_matrix((c_dat, c_idx, c_ind), shape=sub.shape)
 
     def slice_csr(self, start: int, stop: int, dtype=None) -> sp.csr_matrix:
+        if 0 <= start <= stop <= self.shape[0] and _stream.can_read(self.base):
+            return _stream.thin(self, np.arange(start, stop, dtype=np.int64), dtype)
         if isinstance(self.base, CompactCSR):
             sub = self.base.slice_csr(start, stop)
         else:
@@ -599,6 +612,8 @@ class ThinnedView:
 
     def gather_csr(self, rows: np.ndarray, dtype=None) -> sp.csr_matrix:
         rows = np.asarray(rows, dtype=np.int64)
+        if _stream.can_read(self.base):
+            return _stream.thin(self, rows, dtype)
         if isinstance(self.base, CompactCSR):
             sub = self.base.gather_csr(rows)
         else:

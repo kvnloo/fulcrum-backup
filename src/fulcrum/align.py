@@ -50,23 +50,25 @@ def match(D2: np.ndarray, valid: np.ndarray, eps: np.ndarray, rho: np.ndarray, l
             f = torch.where(a, torch.zeros_like(lat), neg_inf)
             g = torch.where(b, torch.zeros_like(lbt), neg_inf)
             v = torch.where(b, torch.ones_like(lbt), torch.zeros_like(lbt))
-            done_mask = torch.zeros(len(D2), dtype=torch.bool, device=torch_dev)
+            live = torch.ones(len(D2), dtype=torch.bool, device=torch_dev)
             for turn in range(TURNS):
                 kv = torch.bmm(K, v.unsqueeze(-1)).squeeze(-1).clamp_min(1e-300)
                 new_f = torch.where(a, rt * (lat - torch.log(kv)) + base, neg_inf)
-                new_f = torch.where(done_mask[:, None], f, new_f)
+                new_f = torch.where(live[:, None], new_f, f)
                 u = torch.exp(new_f)
                 uk = torch.bmm(u.unsqueeze(1), K).squeeze(1).clamp_min(1e-300)
                 new_g = torch.where(b, rt * (lbt - torch.log(uk)), neg_inf)
-                new_g = torch.where(done_mask[:, None], g, new_g)
+                new_g = torch.where(live[:, None], new_g, g)
                 v = torch.exp(new_g)
                 step_f = torch.nan_to_num((new_f - f).abs(), nan=0.0).max(dim=1).values
                 step_g = torch.nan_to_num((new_g - g).abs(), nan=0.0).max(dim=1).values
                 f, g = new_f, new_g
-                if turn:
-                    done_mask = done_mask | (torch.maximum(step_f, step_g) < CLOSE)
-                    if done_mask.all():
+                if turn:                                             # pairs that are done leave when most are, as on processors: the same turns for each, so the same numbers
+                    going = live & (torch.maximum(step_f, step_g) >= CLOSE)
+                    if not going.any():
                         break
+                    if going.sum() < 0.5 * live.sum():
+                        live = going
             return f.cpu().numpy(), g.cpu().numpy(), top.cpu().numpy()
     """Transport plans of many pairs at once (pairs x M x M): entropic, with marginals that need not be met (rho = tau / (tau + eps)). Scalings in place of logarithms; the best partner of every
     row has kernel 1, so nothing overflows, and a row without a partner carries no mass."""
@@ -164,6 +166,8 @@ def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndar
         """What the pairs of donors from s on add to: displacements, shares that are matched and that are not, and log ratios of widths, for every donor and population."""
         a, b = ia[s:s + step], ib[s:s + step]
         ok = here[a][:, :, None] & here[b][:, None]
+        if tree.label is not None:                                   # no population is matched with one of another type
+            ok &= tree.label[:, None] == tree.label
         far = lambda C, sq: np.where(ok, np.maximum(sq[a][:, :, None] + sq[b][:, None] - 2 * C[a] @ C[b].transpose(0, 2, 1), 0.0), np.inf)
         near = lambda D2: lower_quarter(np.sqrt(np.concatenate([D2.min(axis=2), D2.min(axis=1)], axis=1)))
         D2 = far(C, sq)

@@ -8,14 +8,18 @@ from scipy.spatial.distance import cdist
 from scipy.special import logsumexp
 
 
-def overlap_tree(G: np.ndarray, centroids: np.ndarray, iso_vars: np.ndarray) -> np.ndarray:
-    """Average linkage of leaves on overlap relative to chance p(ab) / (p(a) p(b)), falling back to nearest centroids: which nodes join, one after the other."""
+def overlap_tree(G: np.ndarray, centroids: np.ndarray, iso_vars: np.ndarray, label: np.ndarray | None = None) -> np.ndarray:
+    """Average linkage of leaves on overlap relative to chance p(ab) / (p(a) p(b)), falling back to nearest centroids: which nodes join, one after the other. label: annotated types of the leaves, if
+    they are given: those of one type join before types do."""
     A = 0.5 * (np.asarray(G, dtype=np.float64) + np.asarray(G, dtype=np.float64).T)
     M = A.shape[0]
     w = A.sum(axis=1)
     np.fill_diagonal(A, 0.0)
     far = 1.0 + cdist(centroids, centroids, "sqeuclidean") / max(float(np.mean(iso_vars)) * centroids.shape[1], 1e-300)
     key = np.where(A > 0.0, A / np.maximum(np.outer(w, w), 1e-300), -far)
+    late = None if label is None else (label[:, None] != label) * (1.0 + key.max() + far.max())      # keys lie between -max(far) and max(key)
+    if late is not None:
+        key -= late
     np.fill_diagonal(key, -np.inf)
     best = np.argmax(key, axis=1)
     val = key[np.arange(M), best]
@@ -34,6 +38,8 @@ def overlap_tree(G: np.ndarray, centroids: np.ndarray, iso_vars: np.ndarray) -> 
         dead = ~np.isfinite(val)
         dead[j] = True
         row = np.where(A[i] > 0.0, A[i] / np.maximum(w[i] * w, 1e-300), -far[i])
+        if late is not None:
+            row -= late[i]
         row[dead] = -np.inf
         row[i] = -np.inf
         key[i] = row

@@ -1547,7 +1547,7 @@ def test_intrinsic_state_shift(
             return None
         U_xp = Ux[:, :q]
         # Universal contrast-leverage identifiability guard (matching expression.py:140 & api.py):
-        # abstain if any single independent donor/block carries >50% of contrast leverage (e.g. singleton arm in 1v5v5 omnibus)!
+        # abstain if any contrast-active donor/block retains < 5% conditional FWL residual leverage ((1 - h0 - hx) / (1 - h0) < 0.05)!
         if has_blocks and target_const_in_blk:
             _, _bi_lev = np.unique(blk_inv_all[pres_donors], return_inverse=True)
             _nb_lev = int(_bi_lev.max()) + 1
@@ -1853,7 +1853,7 @@ def test_intrinsic_state_shift(
     leaf_score = -np.log10(np.clip(leaf_pval, 1e-16, 1.0))
 
     proj_mat = np.column_stack([leaf_score, leaf_shift_mag])
-    cell_proj = project_leaf_values_streaming(Z, qm, proj_mat, device=device)
+    cell_proj = project_leaf_values_streaming(Z, qm, proj_mat, device=device, label=None if qm.tree is None or qm.tree.label is None else qm.tree.label[qm.cell_leaf_hard])
     cell_score = cell_proj[:, 0]
     cell_shift_mag = cell_proj[:, 1]
     cell_fdr = np.clip(leaf_fdr[qm.cell_leaf_hard], 0.0, 1.0)
